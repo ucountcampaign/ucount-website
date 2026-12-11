@@ -91,9 +91,11 @@ The sitemap and full AI reference also return HTTP 503 if a required source is
 unavailable, so a timeout cannot publish an empty catalogue as current data.
 Successful empty event lookups remove deleted events from the cache.
 
-The Cloudflare WAF custom rule "Block sensitive-file probes" blocks PHP paths and
-common secret-file probes before they reach the Worker. The rule is managed in
-the Cloudflare dashboard, not in this repository. This site has no PHP runtime.
+The Cloudflare WAF custom rule "Block sensitive-file probes" blocks PHP paths,
+WordPress paths (`/wp-`), and common secret-file probes before they reach the
+Worker. The rule is managed in the Cloudflare dashboard, not in this repository.
+This site has no PHP runtime and no WordPress. Find the rule under Domains >
+ucountcampaign.org > Security > Security rules.
 The attack timeline and the limits of the available traffic evidence are
 recorded in [the investigation](docs/php-attack-performance-investigation.md).
 
