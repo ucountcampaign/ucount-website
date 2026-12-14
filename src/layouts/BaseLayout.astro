@@ -18,17 +18,28 @@ import {
   webPageSchema,
   websiteSchema,
 } from "../lib/seo";
+import { isStoreOpen } from "../lib/store-status";
 import "../styles/global.css";
 
 type ActivePage = "home" | "about" | "contact" | "events" | "shop";
 
-const { title, site, activePage, meta, structuredData = [] } = Astro.props as {
+const {
+  title,
+  site,
+  activePage,
+  meta,
+  structuredData = [],
+  storeOpen: storeOpenProp,
+} = Astro.props as {
   title: string;
   site: ResolvedSiteSettings;
   activePage: ActivePage;
   meta?: SeoMeta;
   structuredData?: unknown[];
+  storeOpen?: boolean;
 };
+
+const storeOpen = storeOpenProp ?? isStoreOpen();
 
 const description = truncateDescription(
   meta?.description || site.organizationSummary,
@@ -115,16 +126,30 @@ const jsonLd = [
         }
       }
     });
+
+    function clearCartIfStoreClosed() {
+      if (document.body?.dataset.storeOpen !== "false") {
+        return;
+      }
+
+      document.body.style.overflow = "";
+      try {
+        window.localStorage.removeItem("ucount-cart");
+      } catch {}
+    }
+
+    clearCartIfStoreClosed();
+    document.addEventListener("astro:page-load", clearCartIfStoreClosed);
   </script>
   {jsonLd.map((schema) => (
     <script type="application/ld+json" set:html={safeJsonLd(schema)} />
   ))}
   <slot name="head" />
 </head>
-<body class="bg-white text-neutral-900 overflow-x-hidden">
-  <Header site={site} activePage={activePage} />
+<body class="bg-white text-neutral-900 overflow-x-hidden" data-store-open={storeOpen ? "true" : "false"}>
+  <Header site={site} activePage={activePage} storeOpen={storeOpen} />
   <slot />
   <Footer site={site} activePage={activePage} />
-  <Cart />
+  {storeOpen && <Cart />}
 </body>
 </html>

@@ -3,6 +3,7 @@ import { getFeaturedStoreProducts, getStorefrontProducts, getStoreProductBySlug 
 import { getEvents, getEventBySlug } from "../../src/lib/wix-events.ts";
 import { createWixReadCache, wixUnavailableResponse } from "../../src/lib/wix-read-cache.ts";
 import { GET as sitemap } from "../../src/pages/sitemap.xml.ts";
+import { GET as llmsIndex } from "../../src/pages/llms.txt.ts";
 import { GET as fullFeed } from "../../src/pages/llms-full.txt.ts";
 import { POST as contact } from "../../src/pages/api/contact.ts";
 import { POST as checkout } from "../../src/pages/api/checkout.ts";
@@ -52,8 +53,8 @@ export default {
       return handler({ request, redirect: (location, status) => new Response(null, {status, headers: {Location: location}}) } as Parameters<typeof handler>[0]);
     }
     if (url.pathname === "/configure") { cmsDelay = Number(url.searchParams.get("delay") || 0); productDelay = Number(url.searchParams.get("productDelay") || 0); eventDelay = Number(url.searchParams.get("eventDelay") || 0); malformedEvents = url.searchParams.has("malformedEvents"); truncatedProducts = url.searchParams.has("truncatedProducts"); failedCollections = url.searchParams.has("failedCollections"); eventDeleted = url.searchParams.get("eventDeleted") === "true"; cmsTitle = url.searchParams.get("title") || cmsTitle; clockOffset += Number(url.searchParams.get("advance") || 0); return Response.json({cmsDelay,cmsTitle,clockOffset}); }
-    if (url.pathname === "/sitemap.xml" || url.pathname === "/llms-full.txt") {
-      const handler = url.pathname === "/sitemap.xml" ? sitemap : fullFeed;
+    if (url.pathname === "/sitemap.xml" || url.pathname === "/llms.txt" || url.pathname === "/llms-full.txt") {
+      const handler = url.pathname === "/sitemap.xml" ? sitemap : url.pathname === "/llms.txt" ? llmsIndex : fullFeed;
       return handler({ url } as Parameters<typeof handler>[0]);
     }
     if (url.pathname === "/product") {

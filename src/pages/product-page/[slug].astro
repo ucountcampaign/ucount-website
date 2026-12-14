@@ -10,8 +10,15 @@ import {
   productSchema,
   truncateDescription,
 } from "../../lib/seo";
-import { setPublicCacheControl } from "../../lib/cache";
+import { setStoreCacheControl } from "../../lib/cache";
 import { wixUnavailableResponse } from "../../lib/wix-read-cache";
+import { isStoreOpen } from "../../lib/store-status";
+
+if (!isStoreOpen()) {
+  const response = Astro.redirect("/shop", 302);
+  response.headers.set("Cache-Control", "no-store");
+  return response;
+}
 
 const slug = Astro.params.slug ?? "";
 const [settingsResult, productResult] = await Promise.allSettled([
@@ -137,7 +144,7 @@ const productStructuredData = product
     ]
   : [];
 
-setPublicCacheControl(Astro.response.headers);
+setStoreCacheControl(Astro.response.headers);
 ---
 
 <BaseLayout
