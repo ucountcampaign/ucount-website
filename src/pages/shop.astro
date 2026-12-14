@@ -14,20 +14,22 @@ import {
   resolveSocialImageMeta,
   truncateDescription,
 } from "../lib/seo";
-import { setPublicCacheControl } from "../lib/cache";
+import { setStoreCacheControl } from "../lib/cache";
+import { isStoreOpen } from "../lib/store-status";
 
+const storeOpen = isStoreOpen();
 const [siteSettings, heroContent, freedomContent, storeProductsResult] =
   await Promise.all([
     getSiteSettings(),
     getPageSection("shop", "hero"),
     getPageSection("shop", "freedom-supply-chain"),
-    getStorefrontProducts(),
+    storeOpen ? getStorefrontProducts() : Promise.resolve(null),
   ]);
 
 const site = resolveSiteSettings(siteSettings);
 const siteUrl = getSiteUrl(Astro.url.origin);
-const products = storeProductsResult.products;
-const collections = storeProductsResult.collections ?? [];
+const products = storeProductsResult?.products ?? [];
+const collections = storeProductsResult?.collections ?? [];
 const productPrices = products
   .map((product) => product.priceValue)
   .filter((price): price is number => typeof price === "number");
@@ -50,7 +52,19 @@ const hero = {
     "U COUNT Marketplace empowers survivors of human trafficking by providing economic opportunity through handmade products. Every purchase supports alternative and sustainable income with dignity and hope.",
   ),
 };
-const shopDescription = truncateDescription(hero.body);
+const closedHeroBody =
+  "The U COUNT Marketplace is closed while we build a new online store. It returns in the New Year with the same handmade goods and the same purpose: dignity and sustainable income for survivors of human trafficking. Thank you for shopping with us this year.";
+const shopDescription = truncateDescription(storeOpen ? hero.body : closedHeroBody);
+const shopStructuredData = [
+  breadcrumbSchema(
+    [
+      { name: "Home", path: "/" },
+      { name: "Marketplace", path: "/shop" },
+    ],
+    siteUrl,
+  ),
+  ...(storeOpen && products.length ? [productItemListSchema(products, siteUrl)] : []),
+];
 
 function toVideoEmbedUrl(input: string): string {
   const url = input.trim();
@@ -106,17 +120,18 @@ const freedom = freedomContent
     }
   : null;
 
-setPublicCacheControl(Astro.response.headers);
+setStoreCacheControl(Astro.response.headers);
 ---
 
 <BaseLayout
-  title="Marketplace — U COUNT"
+  title={storeOpen ? "Marketplace — U COUNT" : "Marketplace: Reopening in the New Year — U COUNT"}
   site={site}
   activePage="shop"
+  storeOpen={storeOpen}
   meta={{
     description: shopDescription,
     canonicalPath: "/shop",
-    schemaType: "CollectionPage",
+    schemaType: storeOpen ? "CollectionPage" : "WebPage",
     ...resolveSocialImageMeta(heroContent),
     keywords: [
       "U COUNT Marketplace",
@@ -126,13 +141,7 @@ setPublicCacheControl(Astro.response.headers);
       "freedom supply chain",
     ],
   }}
-  structuredData={[
-    breadcrumbSchema([
-      { name: "Home", path: "/" },
-      { name: "Marketplace", path: "/shop" },
-    ], siteUrl),
-    productItemListSchema(products, siteUrl),
-  ]}
+  structuredData={shopStructuredData}
 >
   <section class="bg-ember-50/40 pt-28 pb-12 lg:pt-36 lg:pb-16">
     <div class="max-w-7xl mx-auto px-6 lg:px-8">
@@ -141,16 +150,49 @@ setPublicCacheControl(Astro.response.headers);
           <div class="w-12 h-px bg-ember-brand"></div>
           <span class="text-base font-semibold uppercase tracking-[0.25em] text-ember-600">{hero.eyebrow}</span>
         </div>
-        <h1 class="font-display font-bold text-4xl sm:text-5xl lg:text-6xl text-neutral-900 tracking-tight mb-5">
-          {hero.title}
-        </h1>
-        <p class="text-lg text-neutral-600 leading-relaxed">
-          {hero.body}
-        </p>
+        {storeOpen ? (
+          <>
+            <h1 class="font-display font-bold text-4xl sm:text-5xl lg:text-6xl text-neutral-900 tracking-tight mb-5">
+              {hero.title}
+            </h1>
+            <p class="text-lg text-neutral-600 leading-relaxed">
+              {hero.body}
+            </p>
+          </>
+        ) : (
+          <>
+            <h1 class="font-display font-bold text-4xl sm:text-5xl lg:text-6xl text-neutral-900 tracking-tight mb-5">
+              Our shop is getting a <span class="text-ember-brand">fresh start.</span>
+            </h1>
+            <p class="text-lg text-neutral-600 leading-relaxed">
+              {closedHeroBody}
+            </p>
+            <div class="mt-8 flex flex-wrap gap-4">
+              <a
+                href={site.newsletterSignupUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="group inline-flex items-center gap-2 rounded-full bg-ember-600 px-6 py-3 font-display font-semibold text-white shadow-lg shadow-ember-600/25 transition-colors hover:bg-ember-700"
+              >
+                Tell me when it reopens
+                <svg class="h-4 w-4 transition-transform group-hover:translate-x-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
+              </a>
+              <a
+                href={site.primaryDonateUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center rounded-full border-2 border-ember-brand px-6 py-3 font-display font-semibold text-ember-700 transition-colors hover:bg-ember-50"
+              >
+                Donate now
+              </a>
+            </div>
+          </>
+        )}
       </div>
     </div>
   </section>
 
+  {storeOpen ? (
   <section class="py-12 lg:py-16">
     <div class="max-w-7xl mx-auto px-6 lg:px-8">
       <div class="flex flex-col gap-5 border-b border-neutral-200 pb-8 lg:flex-row lg:items-end lg:justify-between">
@@ -357,6 +399,84 @@ setPublicCacheControl(Astro.response.headers);
       )}
     </div>
   </section>
+  ) : (
+  <section class="py-12 lg:py-16">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8">
+      <div class="relative overflow-hidden rounded-3xl bg-[linear-gradient(135deg,#77340D_0%,#AB4E19_42%,#C65D21_78%,#8C3D10_100%)] p-8 text-white shadow-xl lg:p-12">
+        <img
+          src="/assets/fingerprint.svg"
+          alt=""
+          aria-hidden="true"
+          class="pointer-events-none absolute -right-12 top-1/2 w-[360px] max-w-none -translate-y-1/2 opacity-[0.09]"
+          style="filter: brightness(0) invert(1);"
+        />
+        <div class="relative z-10 grid gap-8 lg:grid-cols-[1.15fr_0.85fr] lg:items-center lg:gap-12">
+          <div>
+            <p class="text-sm font-semibold uppercase tracking-[0.2em] text-ember-100">While we rebuild</p>
+            <h2 class="mt-3 font-display text-3xl font-bold tracking-tight text-white lg:text-4xl">
+              Thank you for shopping with purpose this year.
+            </h2>
+            <p class="mt-4 max-w-xl text-base leading-relaxed text-white/90">
+              While we transition our storefront for the New Year, our work in prevention, awareness, and survivor restoration continues every day. Here is how you can stay connected in the meantime.
+            </p>
+          </div>
+
+          <div class="space-y-3">
+            <a
+              href={site.primaryDonateUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="group flex items-center justify-between gap-4 rounded-2xl border border-white/65 bg-white/95 px-5 py-4 shadow-lg shadow-ember-900/20 transition-all hover:-translate-y-0.5 hover:bg-white"
+            >
+              <div class="flex items-center gap-4">
+                <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-ember-50 text-ember-600">
+                  <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"/></svg>
+                </div>
+                <div>
+                  <p class="font-display text-base font-semibold text-neutral-900">Give today</p>
+                  <p class="mt-0.5 text-sm text-neutral-600">Your gift funds prevention, awareness, and restoration all year.</p>
+                </div>
+              </div>
+              <svg class="h-5 w-5 shrink-0 text-ember-600 transition-transform group-hover:translate-x-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
+            </a>
+
+            <a
+              href="/events"
+              class="group flex items-center justify-between gap-4 rounded-2xl border border-white/65 bg-white/95 px-5 py-4 shadow-lg shadow-ember-900/20 transition-all hover:-translate-y-0.5 hover:bg-white"
+            >
+              <div class="flex items-center gap-4">
+                <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gold-50 text-gold-700">
+                  <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+                </div>
+                <div>
+                  <p class="font-display text-base font-semibold text-neutral-900">Join us in person</p>
+                  <p class="mt-0.5 text-sm text-neutral-600">Find community education and volunteer opportunities near you.</p>
+                </div>
+              </div>
+              <svg class="h-5 w-5 shrink-0 text-ember-600 transition-transform group-hover:translate-x-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
+            </a>
+
+            <a
+              href="/contact"
+              class="group flex items-center justify-between gap-4 rounded-2xl border border-white/65 bg-white/95 px-5 py-4 shadow-lg shadow-ember-900/20 transition-all hover:-translate-y-0.5 hover:bg-white"
+            >
+              <div class="flex items-center gap-4">
+                <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
+                  <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/></svg>
+                </div>
+                <div>
+                  <p class="font-display text-base font-semibold text-neutral-900">Questions about an order?</p>
+                  <p class="mt-0.5 text-sm text-neutral-600">We are glad to help with a recent purchase or anything else.</p>
+                </div>
+              </div>
+              <svg class="h-5 w-5 shrink-0 text-ember-600 transition-transform group-hover:translate-x-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  )}
 
   {freedom && (
     <section class="relative overflow-hidden bg-ember-50/40 py-16 lg:py-24">
@@ -414,6 +534,7 @@ setPublicCacheControl(Astro.response.headers);
     </section>
   )}
 
+  {storeOpen && (
   <script define:vars={{ productsPerPage, minPrice, maxPrice }}>
     (() => {
     function initMarketplace() {
@@ -901,4 +1022,5 @@ setPublicCacheControl(Astro.response.headers);
     document.addEventListener("astro:page-load", initMarketplace);
     })();
   </script>
+  )}
 </BaseLayout>

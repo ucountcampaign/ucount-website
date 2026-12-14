@@ -3,6 +3,7 @@ import {
   createCheckoutUrlForCart,
   type CheckoutLineItemInput,
 } from "../../lib/wix-store";
+import { isStoreOpen } from "../../lib/store-status";
 
 function getString(formData: FormData, key: string): string {
   const value = formData.get(key);
@@ -66,7 +67,17 @@ function parseCartItems(raw: string): CheckoutLineItemInput[] {
   return items;
 }
 
+function closedCheckoutRedirect(redirect: Parameters<APIRoute>[0]["redirect"]): Response {
+  const response = redirect("/shop", 303);
+  response.headers.set("Cache-Control", "no-store");
+  return response;
+}
+
 export const POST: APIRoute = async ({ request, redirect }) => {
+  if (!isStoreOpen()) {
+    return closedCheckoutRedirect(redirect);
+  }
+
   let formData: FormData;
   try {
     formData = await request.formData();
@@ -91,6 +102,10 @@ export const POST: APIRoute = async ({ request, redirect }) => {
           quantity: getQuantity(getString(formData, "quantity")),
         },
       ];
+
+  if (!isStoreOpen()) {
+    return closedCheckoutRedirect(redirect);
+  }
 
   try {
     const checkoutUrl = await createCheckoutUrlForCart(items);

@@ -19,6 +19,16 @@ export const publicCacheControl = [
   `stale-while-revalidate=${siteCache.staleWhileRevalidateSeconds}`,
 ].join(", ");
 
+// Store-dependent routes must revalidate so scheduled cutoffs and runtime
+// STORE_MODE overrides take effect immediately without waiting out a 1-hour
+// browser stale-while-revalidate window. Upstream Wix data stays memoized in
+// the Worker's in-process read cache.
+export const storeCacheControl = "public, max-age=0, must-revalidate";
+
 export function setPublicCacheControl(headers: Headers): void {
   headers.set("Cache-Control", publicCacheControl);
+}
+
+export function setStoreCacheControl(headers: Headers): void {
+  headers.set("Cache-Control", storeCacheControl);
 }

@@ -25,7 +25,7 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
     compatibility_date: "2026-04-15",
     define: { "import.meta.env": "{}" },
     alias: { "astro:middleware": fileURLToPath(new URL("../node_modules/astro/dist/core/middleware/index.js", import.meta.url)) },
-    vars: { WIX_DATA_API_KEY: "local-fixture-key", WIX_STORES_API_KEY: "local-fixture-key", WIX_EVENTS_API_KEY: "local-fixture-key", WIX_FORMS_API_KEY: "local-fixture-key" },
+    vars: { WIX_DATA_API_KEY: "local-fixture-key", WIX_STORES_API_KEY: "local-fixture-key", WIX_EVENTS_API_KEY: "local-fixture-key", WIX_FORMS_API_KEY: "local-fixture-key", STORE_MODE: "open" },
   }));
   const child = spawn(process.execPath, [
     fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url)),
@@ -119,5 +119,89 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
     const retained = await get<CatalogResult>("/catalog");
     assert.equal(retained.home.products[0].slug, "fixture-product");
     assert.equal(retained.home.collections[0].name, "Fixture category");
+  }
+});
+
+test("Closed store mode blocks checkout and omits products without calling Wix Stores", { timeout: 45000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "ucount-closed-store-test-"));
+  const config = join(directory, "wrangler.json");
+  await writeFile(config, JSON.stringify({
+    name: "ucount-closed-store-verification",
+    main: fileURLToPath(new URL("./fixtures/cache-worker.ts", import.meta.url)),
+    compatibility_date: "2026-04-15",
+    define: { "import.meta.env": "{}" },
+    alias: { "astro:middleware": fileURLToPath(new URL("../node_modules/astro/dist/core/middleware/index.js", import.meta.url)) },
+    vars: {
+      WIX_DATA_API_KEY: "local-fixture-key",
+      WIX_STORES_API_KEY: "local-fixture-key",
+      WIX_EVENTS_API_KEY: "local-fixture-key",
+      WIX_FORMS_API_KEY: "local-fixture-key",
+      STORE_MODE: "closed",
+    },
+  }));
+  const child = spawn(process.execPath, [
+    fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url)),
+    "dev", "--config", config, "--local", "--ip", "127.0.0.1", "--port", "0",
+  ], { env: { ...process.env, WRANGLER_SEND_METRICS: "false" }, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  const capture = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-12000); };
+  child.stdout.on("data", capture);
+  child.stderr.on("data", capture);
+  t.after(async () => {
+    child.kill("SIGTERM");
+    await Promise.race([once(child, "exit"), sleep(2000)]);
+    await rm(directory, { recursive: true, force: true });
+  });
+  let origin: string | undefined;
+  for (let attempt = 0; attempt < 150; attempt++) {
+    origin = output.match(/Ready on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+    if (origin) break;
+    if (child.exitCode !== null) assert.fail(output);
+    await sleep(100);
+  }
+  assert.ok(origin, output);
+
+  const checkoutValid = await fetch(origin + "/api/checkout", {
+    method: "POST",
+    body: new URLSearchParams({ productId: "fixture-product", productSlug: "fixture-product", quantity: "1" }),
+    redirect: "manual",
+  });
+  assert.equal(checkoutValid.status, 303);
+  assert.equal(checkoutValid.headers.get("location"), "/shop");
+  assert.equal(checkoutValid.headers.get("cache-control"), "no-store");
+
+  const checkoutMalformed = await fetch(origin + "/api/checkout", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+    redirect: "manual",
+  });
+  assert.equal(checkoutMalformed.status, 303);
+  assert.equal(checkoutMalformed.headers.get("location"), "/shop");
+
+  const sitemapResponse = await fetch(origin + "/sitemap.xml");
+  assert.equal(sitemapResponse.status, 200);
+  assert.equal(sitemapResponse.headers.get("cache-control"), "public, max-age=0, must-revalidate");
+  const sitemapXml = await sitemapResponse.text();
+  assert.match(sitemapXml, /\/shop<\/loc>/);
+  assert.doesNotMatch(sitemapXml, /fixture-product/);
+
+  const llmsFullResponse = await fetch(origin + "/llms-full.txt");
+  assert.equal(llmsFullResponse.status, 200);
+  assert.equal(llmsFullResponse.headers.get("cache-control"), "public, max-age=0, must-revalidate");
+  const llmsFullText = await llmsFullResponse.text();
+  assert.match(llmsFullText, /\/shop/);
+  assert.match(llmsFullText, /reopening in the New Year/i);
+  assert.doesNotMatch(llmsFullText, /fixture-product/);
+
+  const llmsIndexResponse = await fetch(origin + "/llms.txt");
+  assert.equal(llmsIndexResponse.status, 200);
+  assert.match(await llmsIndexResponse.text(), /reopening in the New Year/i);
+
+  const statsResponse = await fetch(origin + "/stats");
+  assert.equal(statsResponse.status, 200);
+  const calls = await statsResponse.json() as Record<string, number>;
+  for (const pathname of Object.keys(calls)) {
+    assert.doesNotMatch(pathname, /stores-reader|\/ecom\//, `Unexpected Wix store call: ${pathname}`);
   }
 });
