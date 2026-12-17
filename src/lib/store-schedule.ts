@@ -7,6 +7,10 @@
  */
 export const STORE_CLOSES_AT = new Date("2026-12-14T00:00:00-07:00");
 
+/** Mailchimp signup for people who want an email when the Marketplace reopens. */
+export const STORE_REOPEN_SIGNUP_URL =
+  "https://ucountcampaign.us4.list-manage.com/subscribe?u=c1a44deddae520e917cdd5f4e&id=2072e7ee49";
+
 export type StoreMode = "open" | "closed" | "scheduled";
 
 /**

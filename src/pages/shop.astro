@@ -16,6 +16,7 @@ import {
 } from "../lib/seo";
 import { setStoreCacheControl } from "../lib/cache";
 import { isStoreOpen } from "../lib/store-status";
+import { STORE_REOPEN_SIGNUP_URL } from "../lib/store-schedule";
 
 const storeOpen = isStoreOpen();
 const [siteSettings, heroContent, freedomContent, storeProductsResult] =
@@ -52,9 +53,6 @@ const hero = {
     "U COUNT Marketplace empowers survivors of human trafficking by providing economic opportunity through handmade products. Every purchase supports alternative and sustainable income with dignity and hope.",
   ),
 };
-// Mailchimp list for people who want an email when the Marketplace reopens.
-const reopenSignupUrl =
-  "https://ucountcampaign.us4.list-manage.com/subscribe?u=c1a44deddae520e917cdd5f4e&id=2072e7ee49";
 const closedHeroBody =
   "The U COUNT Marketplace is closed while we build a new online store. It returns in the New Year with the same handmade goods and the same purpose: dignity and sustainable income for survivors of human trafficking. Thank you for shopping with us this year.";
 const shopDescription = truncateDescription(storeOpen ? hero.body : closedHeroBody);
@@ -172,7 +170,7 @@ setStoreCacheControl(Astro.response.headers);
             </p>
             <div class="mt-8 flex flex-wrap gap-4">
               <a
-                href={reopenSignupUrl}
+                href={STORE_REOPEN_SIGNUP_URL}
                 target="_blank"
                 rel="noopener noreferrer"
                 class="group inline-flex items-center gap-2 rounded-full bg-ember-600 px-6 py-3 font-display font-semibold text-white shadow-lg shadow-ember-600/25 transition-colors hover:bg-ember-700"
