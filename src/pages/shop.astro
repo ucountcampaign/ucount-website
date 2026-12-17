@@ -16,6 +16,7 @@ import {
 } from "../lib/seo";
 import { setStoreCacheControl } from "../lib/cache";
 import { isStoreOpen } from "../lib/store-status";
+import { STORE_REOPEN_SIGNUP_URL } from "../lib/store-schedule";
 
 const storeOpen = isStoreOpen();
 const [siteSettings, heroContent, freedomContent, storeProductsResult] =
@@ -169,7 +170,7 @@ setStoreCacheControl(Astro.response.headers);
             </p>
             <div class="mt-8 flex flex-wrap gap-4">
               <a
-                href={site.newsletterSignupUrl}
+                href={STORE_REOPEN_SIGNUP_URL}
                 target="_blank"
                 rel="noopener noreferrer"
                 class="group inline-flex items-center gap-2 rounded-full bg-ember-600 px-6 py-3 font-display font-semibold text-white shadow-lg shadow-ember-600/25 transition-colors hover:bg-ember-700"
