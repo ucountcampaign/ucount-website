@@ -2,7 +2,7 @@ import type { APIRoute } from "astro";
 import { getCartVariantDetails } from "../../lib/square-store";
 import { isStoreOpen } from "../../lib/store-status";
 
-// The cart holds at most this many lines worth refreshing in one request.
+// The cart sends at most this many IDs per request and batches the rest.
 const MAX_VARIANTS = 100;
 
 /**
@@ -13,8 +13,9 @@ const MAX_VARIANTS = 100;
 export const GET: APIRoute = async ({ url }) => {
   const headers = { "Cache-Control": "no-store", "Content-Type": "application/json" };
 
+  // The cart skips its refresh when the shop is closed.
   if (!isStoreOpen()) {
-    return new Response(JSON.stringify({ variants: {} }), { headers });
+    return new Response(JSON.stringify({ open: false }), { headers });
   }
 
   const variantIds = [
@@ -27,12 +28,12 @@ export const GET: APIRoute = async ({ url }) => {
   ].slice(0, MAX_VARIANTS);
 
   if (!variantIds.length) {
-    return new Response(JSON.stringify({ variants: {} }), { headers });
+    return new Response(JSON.stringify({ open: true, variants: {} }), { headers });
   }
 
   try {
     const variants = await getCartVariantDetails(variantIds);
-    return new Response(JSON.stringify({ variants }), { headers });
+    return new Response(JSON.stringify({ open: true, variants }), { headers });
   } catch (error) {
     console.error("Failed to refresh cart prices", error);
     return new Response(null, { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "5" } });

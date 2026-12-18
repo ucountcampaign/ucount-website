@@ -901,13 +901,19 @@ setStoreCacheControl(Astro.response.headers);
 
         const stockHint = document.querySelector("[data-stock-hint]");
 
+        // Checkout sells at most 100 units of one option.
+        const CHECKOUT_MAX_QUANTITY = 100;
+
+        // The most the shopper can buy: the option's stock, capped at 100.
         function getCurrentMaxQuantity() {
+          let stock = typeof nonVariantMax === "number" ? nonVariantMax : null;
+
           if (variantInput && variantInput.value) {
             const variant = variants.find((item) => item.id === variantInput.value);
-            return variant && typeof variant.quantity === "number" ? variant.quantity : null;
+            stock = variant && typeof variant.quantity === "number" ? variant.quantity : null;
           }
 
-          return typeof nonVariantMax === "number" ? nonVariantMax : null;
+          return typeof stock === "number" ? Math.min(stock, CHECKOUT_MAX_QUANTITY) : CHECKOUT_MAX_QUANTITY;
         }
 
         function setQuantity(value) {
@@ -917,7 +923,7 @@ setStoreCacheControl(Astro.response.headers);
 
           const min = Number.parseInt(quantityInput.min || "1", 10);
           const limit = getCurrentMaxQuantity();
-          const max = typeof limit === "number" ? Math.max(1, Math.min(limit, 100)) : 100;
+          const max = Math.max(1, limit);
           const nextValue = Math.min(max, Math.max(min, value));
           quantityInput.value = String(nextValue);
           applyQuantityLimit();
@@ -930,36 +936,24 @@ setStoreCacheControl(Astro.response.headers);
 
           const limit = getCurrentMaxQuantity();
           const current = Number.parseInt(quantityInput.value || "1", 10) || 1;
+          quantityInput.max = String(Math.max(1, limit));
 
-          if (typeof limit === "number") {
-            // Checkout sells at most 100 units of one option.
-            quantityInput.max = String(Math.max(1, Math.min(limit, 100)));
+          if (current > limit) {
+            quantityInput.value = String(Math.max(1, limit));
+          }
 
-            if (current > limit) {
-              quantityInput.value = String(Math.max(1, limit));
-            }
+          if (quantityIncrement) {
+            quantityIncrement.disabled =
+              quantityIncrement.dataset.lockedOut === "true" ||
+              Number.parseInt(quantityInput.value || "1", 10) >= limit;
+          }
 
-            if (quantityIncrement) {
-              quantityIncrement.disabled =
-                quantityIncrement.dataset.lockedOut === "true" ||
-                Number.parseInt(quantityInput.value || "1", 10) >= limit;
-            }
-
-            if (stockHint) {
-              if (limit <= 10) {
-                stockHint.textContent =
-                  limit === 1 ? "Only 1 left in stock" : `Only ${limit} left in stock`;
-                stockHint.hidden = false;
-              } else {
-                stockHint.hidden = true;
-              }
-            }
-          } else {
-            quantityInput.max = "100";
-            if (quantityIncrement) {
-              quantityIncrement.disabled = quantityIncrement.dataset.lockedOut === "true";
-            }
-            if (stockHint) {
+          if (stockHint) {
+            if (limit <= 10) {
+              stockHint.textContent =
+                limit === 1 ? "Only 1 left in stock" : `Only ${limit} left in stock`;
+              stockHint.hidden = false;
+            } else {
               stockHint.hidden = true;
             }
           }
@@ -974,6 +968,9 @@ setStoreCacheControl(Astro.response.headers);
         });
 
         checkoutForm?.addEventListener("submit", (event) => {
+          // Clamp a typed quantity to the limit before Buy Now sends it.
+          applyQuantityLimit();
+
           if (variantInput && !variantInput.value) {
             event.preventDefault();
             variantError?.removeAttribute("hidden");

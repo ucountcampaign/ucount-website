@@ -123,10 +123,20 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
   assert.equal(await paymentLinks(), linksBefore);
   // The cart refreshes saved lines with current prices and stock. Hidden and
   // unknown variations are left out.
-  const cartRefresh = await get<{ variants: Record<string, unknown> }>("/api/cart?variants=scarf-dear,scarf-hidden,unknown-id");
-  assert.deepEqual(cartRefresh.variants, {
-    "scarf-dear": { productId: "fixture-scarf", price: "$20.00", priceValue: 20, inStock: true, quantity: 4 },
+  const cartResponse = await fetch(origin + "/api/cart?variants=scarf-dear,scarf-hidden,unknown-id");
+  assert.equal(cartResponse.headers.get("cache-control"), "no-store");
+  const cartRefresh = await cartResponse.json();
+  assert.deepEqual(cartRefresh, {
+    open: true,
+    variants: { "scarf-dear": { productId: "fixture-scarf", price: "$20.00", priceValue: 20, inStock: true, quantity: 4 } },
   });
+
+  // Invalid IDs never reach Square, and one request covers at most 100 IDs.
+  const statsBeforeInvalid = await get<Record<string, number>>("/stats");
+  assert.deepEqual(await get("/api/cart?variants=bad!id,%20"), { open: true, variants: {} });
+  assert.deepEqual(await get("/stats"), statsBeforeInvalid);
+  const overLimit = Array.from({ length: 100 }, (_, index) => `filler-${index}`).concat("scarf-dear").join(",");
+  assert.deepEqual(await get(`/api/cart?variants=${overLimit}`), { open: true, variants: {} });
 
   // Checkout finds the item by ID, so a saved line with a stale slug still works.
   const scarfOrder = await submit("/api/checkout", { cart: JSON.stringify([{ ...line("scarf-dear", 4, "fixture-scarf"), productSlug: "stale-slug" }]) });
@@ -161,6 +171,12 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
     assert.equal(retained.home.products[0].slug, "fixture-product");
     assert.equal(retained.home.collections[0].name, "Fixture category");
   }
+  // Cart prices never come from data older than a minute. With Square still
+  // failing, the cart endpoint answers 503 and the cart keeps its saved values.
+  const unavailableCart = await fetch(origin + "/api/cart?variants=scarf-dear");
+  assert.equal(unavailableCart.status, 503);
+  assert.equal(unavailableCart.headers.get("cache-control"), "no-store");
+  assert.equal(unavailableCart.headers.get("retry-after"), "5");
 });
 
 test("Closed store mode blocks checkout and omits products without calling Square", { timeout: 45000 }, async (t) => {
@@ -241,7 +257,7 @@ test("Closed store mode blocks checkout and omits products without calling Squar
   assert.match(await llmsIndexResponse.text(), /reopening in the New Year/i);
 
   const closedCart = await fetch(origin + "/api/cart?variants=fixture-variation");
-  assert.deepEqual(await closedCart.json(), { variants: {} });
+  assert.deepEqual(await closedCart.json(), { open: false });
 
   const statsResponse = await fetch(origin + "/stats");
   assert.equal(statsResponse.status, 200);

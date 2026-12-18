@@ -4,9 +4,9 @@
  *
  * - Production is read only. The production client refuses every endpoint
  *   that is not in PRODUCTION_READS.
- * - The sandbox catalog is replaced. The script reads production and
- *   downloads every image first, then deletes every sandbox item, category and
- *   image, then copies the test items in. It stops on any Square error.
+ * - The sandbox catalog is replaced. The script reads production, downloads
+ *   and uploads every image, then deletes the old sandbox items, categories
+ *   and images, then copies the test items in. It stops on any Square error.
  * - "Test items" are the items in any category whose name starts with
  *   CATEGORY_PREFIX (default "BEE'S TEST"). The copy keeps their other
  *   categories, images, variations, prices, archive state, website visibility
@@ -107,7 +107,7 @@ function squareClient(host: string, token: string, allowed?: Set<string>) {
     const isObject = typeof data === "object" && data !== null && !Array.isArray(data);
     // Square can report errors in a success response, for example in a batch.
     if (!response.ok || !isObject || data.errors?.length) {
-      throw new Error(`${path}: ${JSON.stringify(data.errors ?? response.status)}`);
+      throw new Error(`${path}: ${JSON.stringify(data?.errors ?? response.status)}`);
     }
     return data;
   }
@@ -116,6 +116,7 @@ function squareClient(host: string, token: string, allowed?: Set<string>) {
     const objects: CatalogObject[] = [];
     const related: CatalogObject[] = [];
     let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     do {
       const page: SearchResponse = await call("/v2/catalog/search", {
         object_types: objectTypes,
@@ -126,6 +127,8 @@ function squareClient(host: string, token: string, allowed?: Set<string>) {
       objects.push(...(page.objects ?? []));
       related.push(...(page.related_objects ?? []));
       cursor = page.cursor;
+      if (cursor && seenCursors.has(cursor)) throw new Error(`Square repeated a catalog page cursor on ${host}.`);
+      if (cursor) seenCursors.add(cursor);
     } while (cursor);
     return { objects, related };
   }
@@ -192,8 +195,10 @@ for (const ids of chunks(trackedVariationIds, 500)) {
       "/v2/inventory/counts/batch-retrieve",
       { catalog_object_ids: ids, location_ids: [productionLocation], states: ["IN_STOCK"], ...(cursor ? { cursor } : {}) },
     );
-    // Keep only this location's counts, as the storefront does.
-    counts.push(...(page.counts ?? []).filter((count) => count.location_id === productionLocation));
+    // Keep only this location's IN_STOCK counts, as the storefront does.
+    counts.push(
+      ...(page.counts ?? []).filter((count) => count.location_id === productionLocation && count.state === "IN_STOCK"),
+    );
     cursor = page.cursor;
     if (cursor && seenCursors.has(cursor)) throw new Error("Square repeated an inventory page cursor. The sandbox is unchanged.");
     if (cursor) seenCursors.add(cursor);
@@ -227,13 +232,25 @@ for (const imageId of imageIds) {
   downloads.push({ imageId, image, filePath, contentType, fileName: new URL(url).pathname.split("/").pop() || "image.jpg" });
 }
 
-// 2. Empty the sandbox catalog.
-const existing = (await sandbox.search(["ITEM", "CATEGORY", "IMAGE"])).objects.map((object) => object.id);
-for (const ids of chunks(existing, 200)) {
-  await sandbox.call("/v2/catalog/batch-delete", { object_ids: ids });
-}
+// Check every stock count before the sandbox changes.
+// Square allows negative stock, but a physical count cannot be negative.
+const quantityByVariation = new Map(
+  counts.map((count) => {
+    const quantity = Number(count.quantity);
+    if (count.quantity?.trim() === "" || !Number.isFinite(quantity)) {
+      throw new Error(`Square returned an invalid stock count for ${count.catalog_object_id}. The sandbox is unchanged.`);
+    }
+    return [count.catalog_object_id, String(Math.max(0, quantity))];
+  }),
+);
+for (const variationId of soldOutVariationIds) quantityByVariation.set(variationId, "0");
 
-// 3. Upload each image once, unattached, so items and variations can share it.
+// The old sandbox catalog, listed before this run adds anything.
+const existing = (await sandbox.search(["ITEM", "CATEGORY", "IMAGE"])).objects.map((object) => object.id);
+
+// 2. Upload each image once, unattached, so items and variations can share it.
+// Uploads run before the old catalog is deleted: if Square rejects an image,
+// the sandbox keeps its items. A later run removes any leftover images.
 const sandboxImageIds = new Map<string, string>();
 for (const { imageId, image, filePath, contentType, fileName } of downloads) {
   const form = new FormData();
@@ -249,9 +266,21 @@ for (const { imageId, image, filePath, contentType, fileName } of downloads) {
     body: form,
     signal: AbortSignal.timeout(60_000),
   });
-  const data = (await response.json()) as { image?: { id: string }; errors?: unknown[] };
-  if (!response.ok || !data.image || data.errors?.length) throw new Error(`Image upload failed for ${imageId}: ${JSON.stringify(data.errors)}`);
-  sandboxImageIds.set(imageId, data.image.id);
+  const data = (await response.json()) as { image?: { id?: string }; errors?: unknown[] } | null;
+  const uploadedId = data?.image?.id;
+  if (!response.ok || typeof uploadedId !== "string" || !uploadedId || data?.errors?.length) {
+    throw new Error(`Image upload failed for ${imageId}: ${JSON.stringify(data?.errors ?? response.status)}`);
+  }
+  sandboxImageIds.set(imageId, uploadedId);
+}
+
+// 3. Delete the old sandbox catalog, but not the images uploaded above. Square
+// can answer an upload with an existing image's ID, so filter by the IDs it
+// returned, not only by what was listed before the uploads.
+const keptImageIds = new Set(sandboxImageIds.values());
+const toDelete = existing.filter((id) => !keptImageIds.has(id));
+for (const ids of chunks(toDelete, 200)) {
+  await sandbox.call("/v2/catalog/batch-delete", { object_ids: ids });
 }
 
 // 4. Copy categories and items in one batch. "#<production id>" is a
@@ -344,11 +373,6 @@ if (unmapped.length) throw new Error(`Square did not create ${unmapped.length} o
 
 // 5. Set sandbox stock to the production IN_STOCK counts.
 const occurredAt = new Date().toISOString();
-// Square allows negative stock, but a physical count cannot be negative.
-const quantityByVariation = new Map(
-  counts.map((count) => [count.catalog_object_id, String(Math.max(0, Number(count.quantity) || 0))]),
-);
-for (const variationId of soldOutVariationIds) quantityByVariation.set(variationId, "0");
 const changes = [...quantityByVariation].map(([variationId, quantity]) => ({
   type: "PHYSICAL_COUNT",
   physical_count: {
@@ -365,7 +389,7 @@ for (const batch of chunks(changes, 100)) {
 
 console.log(
   [
-    `Removed ${existing.length} sandbox objects.`,
+    `Removed ${toDelete.length} sandbox objects.`,
     `Copied ${items.length} items, ${variations.length} variations, ${categoryObjects.length} categories, ${sandboxImageIds.size} images and ${changes.length} stock counts.`,
     ...(soldOutVariationIds.size ? [`Set ${soldOutVariationIds.size} sold-out variations to zero stock.`] : []),
     ...items.map((item) => `  - ${item.item_data?.name}${item.item_data?.is_archived ? " (archived)" : ""}`),

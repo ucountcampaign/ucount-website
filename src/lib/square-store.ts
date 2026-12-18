@@ -291,7 +291,7 @@ async function squareApiRequest<T>(
   const isObject = typeof data === "object" && data !== null && !Array.isArray(data);
 
   if (!response.ok || !text || !isObject || data.errors?.length) {
-    const detail = data.errors?.[0]?.detail ?? data.errors?.[0]?.code;
+    const detail = data?.errors?.[0]?.detail ?? data?.errors?.[0]?.code;
 
     throw new Error(
       detail ||
