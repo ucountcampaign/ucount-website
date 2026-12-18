@@ -121,6 +121,13 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
     assert.equal(rejected.headers.get("location"), "/shop?checkout=error", JSON.stringify(lines));
   }
   assert.equal(await paymentLinks(), linksBefore);
+  // The cart refreshes saved lines with current prices and stock. Hidden and
+  // unknown variations are left out.
+  const cartRefresh = await get<{ variants: Record<string, unknown> }>("/api/cart?variants=scarf-dear,scarf-hidden,unknown-id");
+  assert.deepEqual(cartRefresh.variants, {
+    "scarf-dear": { productId: "fixture-scarf", price: "$20.00", priceValue: 20, inStock: true, quantity: 4 },
+  });
+
   // Checkout finds the item by ID, so a saved line with a stale slug still works.
   const scarfOrder = await submit("/api/checkout", { cart: JSON.stringify([{ ...line("scarf-dear", 4, "fixture-scarf"), productSlug: "stale-slug" }]) });
   assert.equal(scarfOrder.headers.get("location"), "https://square.link/u/fixture");
@@ -232,6 +239,9 @@ test("Closed store mode blocks checkout and omits products without calling Squar
   const llmsIndexResponse = await fetch(origin + "/llms.txt");
   assert.equal(llmsIndexResponse.status, 200);
   assert.match(await llmsIndexResponse.text(), /reopening in the New Year/i);
+
+  const closedCart = await fetch(origin + "/api/cart?variants=fixture-variation");
+  assert.deepEqual(await closedCart.json(), { variants: {} });
 
   const statsResponse = await fetch(origin + "/stats");
   assert.equal(statsResponse.status, 200);

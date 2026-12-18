@@ -162,6 +162,7 @@ export type StoreProductVariant = {
   label: string;
   choices: Record<string, string>;
   price: string;
+  priceValue: number | null;
   sku: string;
   inStock: boolean;
   visible: boolean;
@@ -601,6 +602,7 @@ function mapVariants(
         label: getVariantLabel(variation, choices, name),
         choices,
         price: formatMoney(priceMoney) || fallbackPrice,
+        priceValue: moneyValue(priceMoney),
         sku: data?.sku?.trim() ?? "",
         inStock: stock.inStock,
         visible: data?.sellable !== false,
@@ -1219,6 +1221,44 @@ function resolveCheckoutVariant(
   }
 
   return variant;
+}
+
+/** Current price and stock for a saved cart line's variation. */
+export type CartVariantDetails = {
+  productId: string;
+  price: string;
+  priceValue: number | null;
+  inStock: boolean;
+  quantity: number | null;
+};
+
+/**
+ * Looks up current details for saved cart variations, so the cart shows the
+ * prices and stock that checkout will use. Unknown or unsellable variation
+ * IDs are left out. Throws when Square cannot be read.
+ */
+export async function getCartVariantDetails(
+  variantIds: string[],
+): Promise<Record<string, CartVariantDetails>> {
+  const wanted = new Set(variantIds);
+  const catalog = await getCatalog(getCachedProductValue);
+  const details: Record<string, CartVariantDetails> = {};
+
+  for (const product of catalog.products) {
+    for (const variant of product.variants) {
+      if (variant.visible && wanted.has(variant.id)) {
+        details[variant.id] = {
+          productId: product.id,
+          price: variant.price,
+          priceValue: variant.priceValue,
+          inStock: variant.inStock,
+          quantity: variant.quantity,
+        };
+      }
+    }
+  }
+
+  return details;
 }
 
 // Payment Link orders and the cart both cap each variation at 100 units.

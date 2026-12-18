@@ -7,6 +7,7 @@ import { GET as llmsIndex } from "../../src/pages/llms.txt.ts";
 import { GET as fullFeed } from "../../src/pages/llms-full.txt.ts";
 import { POST as contact } from "../../src/pages/api/contact.ts";
 import { POST as checkout } from "../../src/pages/api/checkout.ts";
+import { GET as cartDetails } from "../../src/pages/api/cart.ts";
 const read = createWixReadCache();
 let cmsDelay = 0;
 let productDelay = 0;
@@ -97,6 +98,7 @@ export default {
       return handler({ request, redirect: (location, status) => new Response(null, {status, headers: {Location: location}}) } as Parameters<typeof handler>[0]);
     }
     if (url.pathname === "/configure") { cmsDelay = Number(url.searchParams.get("delay") || 0); productDelay = Number(url.searchParams.get("productDelay") || 0); eventDelay = Number(url.searchParams.get("eventDelay") || 0); malformedEvents = url.searchParams.has("malformedEvents"); failedCatalog = url.searchParams.has("failedCatalog"); failedInventory = url.searchParams.has("failedInventory"); erroredCatalog = url.searchParams.has("erroredCatalog"); malformedCatalog = url.searchParams.has("malformedCatalog"); emptyCatalog = url.searchParams.has("emptyCatalog"); arrayCatalog = url.searchParams.has("arrayCatalog"); malformedInventory = url.searchParams.has("malformedInventory"); eventDeleted = url.searchParams.get("eventDeleted") === "true"; cmsTitle = url.searchParams.get("title") || cmsTitle; clockOffset += Number(url.searchParams.get("advance") || 0); return Response.json({cmsDelay,cmsTitle,clockOffset}); }
+    if (url.pathname === "/api/cart") return cartDetails({ url } as Parameters<typeof cartDetails>[0]);
     if (url.pathname === "/sitemap.xml" || url.pathname === "/llms.txt" || url.pathname === "/llms-full.txt") {
       const handler = url.pathname === "/sitemap.xml" ? sitemap : url.pathname === "/llms.txt" ? llmsIndex : fullFeed;
       return handler({ url } as Parameters<typeof handler>[0]);

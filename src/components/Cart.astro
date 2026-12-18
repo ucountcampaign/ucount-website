@@ -422,8 +422,50 @@ const checkoutErrorMessage =
     openDrawer();
   }
 
+  type CartVariantDetails = {
+    price: string;
+    priceValue: number | null;
+    inStock: boolean;
+    quantity: number | null;
+  };
+
+  /**
+   * Replaces saved prices and stock limits with current values, so the cart
+   * never shows an old price. On a failed request the cart keeps its saved
+   * values; checkout still uses Square's current prices.
+   */
+  async function refreshCart() {
+    const variantIds = readCart().map((item) => item.variantId).filter(Boolean);
+    if (!variantIds.length) return;
+
+    try {
+      const response = await fetch(`/api/cart?variants=${encodeURIComponent(variantIds.join(","))}`);
+      if (!response.ok) return;
+      const { variants } = (await response.json()) as { variants?: Record<string, CartVariantDetails> };
+      if (!variants) return;
+
+      // Read again: the shopper may have changed the cart during the request.
+      const cart = readCart();
+      for (const item of cart) {
+        const current = variants[item.variantId];
+        if (!current) continue;
+        if (current.price) item.price = current.price;
+        if (typeof current.priceValue === "number") item.priceValue = current.priceValue;
+        if (current.inStock && typeof current.quantity === "number") {
+          item.maxQuantity = current.quantity;
+          item.quantity = clampQuantity(item.quantity, current.quantity);
+        }
+      }
+      writeCart(cart);
+      render();
+    } catch {
+      // Keep the saved values when the refresh fails.
+    }
+  }
+
   function openDrawer() {
     if (!drawer) return;
+    void refreshCart();
     if (checkoutError) checkoutError.hidden = true;
     drawer.classList.remove("translate-x-full");
     drawer.setAttribute("aria-hidden", "false");
