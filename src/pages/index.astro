@@ -15,7 +15,11 @@ import {
 } from "../lib/wix-cms";
 import { createWixImageSrcSet, resizeWixImageUrl } from "../lib/images";
 import { resolveSocialImageMeta, truncateDescription } from "../lib/seo";
-import { setPublicCacheControl } from "../lib/cache";
+import { setStoreCacheControl } from "../lib/cache";
+import { isStoreOpen } from "../lib/store-status";
+import { STORE_REOPEN_SIGNUP_URL } from "../lib/store-schedule";
+
+const storeOpen = isStoreOpen();
 
 const [
   siteSettings,
@@ -50,7 +54,7 @@ const [
   getImpactAllocations("region"),
   getInitiatives("home"),
   getPartners(),
-  getFeaturedStoreProducts(6),
+  storeOpen ? getFeaturedStoreProducts(6) : Promise.resolve(null),
 ]);
 
 const site = resolveSiteSettings(siteSettings);
@@ -345,7 +349,9 @@ const partnerCards = (partnersResult.length ? partnersResult : defaultPartners).
 
 const initialPartnerId =
   partnerCards.find((partner) => partner.featured)?.id ?? partnerCards[0]?.id;
-const storeProducts = storeProductsResult.products;
+const storeProducts = storeProductsResult?.products ?? [];
+const allProductsUrl = storeProductsResult?.allProductsUrl ?? "/shop";
+const heroPrimaryPointsToShop = localizeInternalUrl(hero.primaryCtaUrl) === "/shop";
 const heroImage = resizeWixImageUrl(hero.image, {
   width: 960,
   height: 722,
@@ -378,7 +384,7 @@ const homeDescription = truncateDescription(
   "U COUNT fights human trafficking with hope, courage, and justice through prevention, awareness, restoration, partners, and a shop-with-purpose marketplace.",
 );
 
-setPublicCacheControl(Astro.response.headers);
+setStoreCacheControl(Astro.response.headers);
 
 const donateCta = {
   title: cmsText(
@@ -397,11 +403,13 @@ const donateCta = {
   secondaryCtaLabel: cmsText(donateContent?.secondaryCtaLabel, "Shop the Marketplace"),
   secondaryCtaUrl: localizeInternalUrl(cmsText(donateContent?.secondaryCtaUrl, "/shop")),
 };
+const donateSecondaryPointsToShop = donateCta.secondaryCtaUrl === "/shop";
 ---
 <BaseLayout
   title="U COUNT — Hope, Courage & Justice Against Human Trafficking"
   site={site}
   activePage="home"
+  storeOpen={storeOpen}
   meta={{
     description: homeDescription,
     canonicalPath: "/",
@@ -1402,13 +1410,27 @@ const donateCta = {
         </p>
 
         <div class="flex flex-wrap gap-4 fade-up" style="animation-delay: 0.4s;">
-          <a href={hero.primaryCtaUrl} class="group inline-flex items-center gap-2 px-8 py-4 bg-neutral-900 text-white font-display font-semibold text-base rounded-full hover:bg-neutral-800 transition-all shadow-xl shadow-neutral-900/20">
-            {hero.primaryCtaLabel}
-            <svg class="w-4 h-4 group-hover:translate-x-1 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
-          </a>
-          <a href={hero.secondaryCtaUrl} target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-8 py-4 border-2 border-ember-brand text-ember-700 font-display font-semibold text-base rounded-full hover:bg-ember-50 transition-all">
-            {hero.secondaryCtaLabel}
-          </a>
+          {!storeOpen && heroPrimaryPointsToShop ? (
+            <>
+              <a href={hero.secondaryCtaUrl} target="_blank" rel="noopener noreferrer" class="group inline-flex items-center gap-2 px-8 py-4 bg-neutral-900 text-white font-display font-semibold text-base rounded-full hover:bg-neutral-800 transition-all shadow-xl shadow-neutral-900/20">
+                {hero.secondaryCtaLabel}
+                <svg class="w-4 h-4 group-hover:translate-x-1 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
+              </a>
+              <a href="#impact" class="inline-flex items-center gap-2 px-8 py-4 border-2 border-ember-brand text-ember-700 font-display font-semibold text-base rounded-full hover:bg-ember-50 transition-all">
+                See Our Impact
+              </a>
+            </>
+          ) : (
+            <>
+              <a href={hero.primaryCtaUrl} class="group inline-flex items-center gap-2 px-8 py-4 bg-neutral-900 text-white font-display font-semibold text-base rounded-full hover:bg-neutral-800 transition-all shadow-xl shadow-neutral-900/20">
+                {hero.primaryCtaLabel}
+                <svg class="w-4 h-4 group-hover:translate-x-1 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
+              </a>
+              <a href={hero.secondaryCtaUrl} target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-8 py-4 border-2 border-ember-brand text-ember-700 font-display font-semibold text-base rounded-full hover:bg-ember-50 transition-all">
+                {hero.secondaryCtaLabel}
+              </a>
+            </>
+          )}
         </div>
 
         <div class="flex flex-wrap gap-8 lg:gap-12 mt-16 pt-8 border-t border-neutral-200 fade-up" style="animation-delay: 0.55s;">
@@ -1636,6 +1658,7 @@ const donateCta = {
   </section>
 
   <!-- SHOP SECTION (moved below Partners per feedback) -->
+  {storeOpen ? (
   <section id="shop" class="relative py-24 lg:py-32 bg-white">
     <div class="relative z-10 max-w-7xl mx-auto px-6 lg:px-8">
       <div class="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6 mb-14">
@@ -1655,7 +1678,7 @@ const donateCta = {
           </h2>
           <p class="text-neutral-500 text-lg mt-3 max-w-lg">{shopIntro.body}</p>
         </div>
-        <a href={storeProductsResult.allProductsUrl} class="group inline-flex items-center gap-2 text-ember-600 font-display font-semibold hover:text-ember-brand transition-colors whitespace-nowrap">
+        <a href={allProductsUrl} class="group inline-flex items-center gap-2 text-ember-600 font-display font-semibold hover:text-ember-brand transition-colors whitespace-nowrap">
           View All Products
           <svg class="w-4 h-4 group-hover:translate-x-1 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
         </a>
@@ -1702,6 +1725,43 @@ const donateCta = {
       </div>
     </div>
   </section>
+  ) : (
+  <section id="shop" class="relative py-16 lg:py-20 bg-white">
+    <div class="relative z-10 max-w-7xl mx-auto px-6 lg:px-8">
+      <div class="flex items-center gap-3 mb-6">
+        <div class="w-12 h-px bg-ember-brand"></div>
+        <span class="text-base font-semibold uppercase tracking-[0.25em] text-ember-600">{shopIntro.eyebrow}</span>
+      </div>
+      <div class="rounded-3xl border border-ember-100 bg-ember-50/40 p-8 lg:p-12 lg:flex lg:items-center lg:justify-between lg:gap-12">
+        <div class="max-w-xl">
+          <h2 class="font-display font-bold text-3xl lg:text-4xl text-neutral-900">
+            Back in the <span class="text-ember-brand">New Year.</span>
+          </h2>
+          <p class="mt-3 text-lg text-neutral-600 leading-relaxed">
+            Our Marketplace is taking a short pause while we build a new online store. The handmade goods you love, and the women who make them, will be back soon.
+          </p>
+        </div>
+        <div class="mt-8 flex flex-wrap gap-4 lg:mt-0 lg:shrink-0">
+          <a
+            href={STORE_REOPEN_SIGNUP_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="group inline-flex items-center gap-2 rounded-full bg-ember-600 px-6 py-3 font-display font-semibold text-white shadow-lg shadow-ember-600/25 transition-colors hover:bg-ember-700"
+          >
+            Tell me when it reopens
+            <svg class="h-4 w-4 transition-transform group-hover:translate-x-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 8l4 4m0 0l-4 4m4-4H3"/></svg>
+          </a>
+          <a
+            href="/shop"
+            class="inline-flex items-center rounded-full border-2 border-ember-brand px-6 py-3 font-display font-semibold text-ember-700 transition-colors hover:bg-ember-50"
+          >
+            Read more
+          </a>
+        </div>
+      </div>
+    </div>
+  </section>
+  )}
 
   <section id="donate" class="relative ember-gradient grain overflow-hidden">
     <div class="absolute inset-0">
@@ -1725,9 +1785,15 @@ const donateCta = {
         <a href={donateCta.primaryCtaUrl} target="_blank" rel="noopener noreferrer" class="px-8 py-4 bg-white text-ember-800 font-display font-bold text-base rounded-full hover:bg-neutral-50 transition-colors shadow-xl shadow-black/10">
           {donateCta.primaryCtaLabel}
         </a>
-        <a href={donateCta.secondaryCtaUrl} class="px-8 py-4 bg-white/10 text-white font-display font-bold text-base rounded-full border-2 border-white/30 hover:bg-white/20 transition-colors backdrop-blur">
-          {donateCta.secondaryCtaLabel}
-        </a>
+        {!storeOpen && donateSecondaryPointsToShop ? (
+          <a href={site.newsletterSignupUrl} target="_blank" rel="noopener noreferrer" class="px-8 py-4 bg-white/10 text-white font-display font-bold text-base rounded-full border-2 border-white/30 hover:bg-white/20 transition-colors backdrop-blur">
+            Get our newsletter
+          </a>
+        ) : (
+          <a href={donateCta.secondaryCtaUrl} class="px-8 py-4 bg-white/10 text-white font-display font-bold text-base rounded-full border-2 border-white/30 hover:bg-white/20 transition-colors backdrop-blur">
+            {donateCta.secondaryCtaLabel}
+          </a>
+        )}
         <a href="/about" class="px-8 py-4 bg-white/10 text-white font-display font-bold text-base rounded-full border-2 border-white/30 hover:bg-white/20 transition-colors backdrop-blur">
           Learn More
         </a>

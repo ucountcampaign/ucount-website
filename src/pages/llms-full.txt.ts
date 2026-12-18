@@ -8,7 +8,9 @@ import {
 import { getEvents } from "../lib/wix-events";
 import { getStorefrontProducts } from "../lib/square-store";
 import { getSiteUrl, stripTags, truncateDescription } from "../lib/seo";
-import { publicCacheControl } from "../lib/cache";
+import { storeCacheControl } from "../lib/cache";
+import { wixUnavailableResponse } from "../lib/wix-read-cache";
+import { isStoreOpen } from "../lib/store-status";
 
 function lineItems<T>(items: T[], render: (item: T) => string): string {
   return items.length ? items.map(render).join("\n") : "- None currently listed.";
@@ -16,17 +18,27 @@ function lineItems<T>(items: T[], render: (item: T) => string): string {
 
 export const GET: APIRoute = async ({ url }) => {
   const siteUrl = getSiteUrl(url.origin);
-  const [siteSettings, initiatives, partners, events, storefront] =
-    await Promise.all([
-      getSiteSettings(),
-      getInitiatives("home"),
-      getPartners(),
+  const storeOpen = isStoreOpen();
+  const data = await Promise.all([
+      getSiteSettings({ strict: true }),
+      getInitiatives("home", { strict: true }),
+      getPartners({ strict: true }),
       getEvents(),
-      getStorefrontProducts(),
-    ]);
+      storeOpen ? getStorefrontProducts({ strict: true }) : Promise.resolve(null),
+    ]).catch(() => null);
+  if (!data || data[3].source === "unavailable") return wixUnavailableResponse();
+  const [siteSettings, initiatives, partners, events, storefront] = data;
   const site = resolveSiteSettings(siteSettings);
   const upcomingEvents = events.upcomingEvents.slice(0, 12);
-  const products = storefront.products.slice(0, 24);
+  const products = (storefront?.products ?? []).slice(0, 24);
+  const marketplaceListing = storeOpen
+    ? lineItems(products, (product) => {
+        const description = product.description
+          ? ` - ${truncateDescription(product.description, 140)}`
+          : "";
+        return `- ${product.name}: ${siteUrl}${product.url}${description}`;
+      })
+    : "- Status: Online store temporarily closed for a storefront reboot; reopening in the New Year.";
   const body = `# ${site.siteName} Full AI Reference
 
 ## Canonical Identity
@@ -43,6 +55,7 @@ export const GET: APIRoute = async ({ url }) => {
 - Donate: ${site.primaryDonateUrl}
 - Facebook: ${site.facebookUrl}
 - Instagram: ${site.instagramUrl}
+- Newsletter signup: ${site.newsletterSignupUrl}
 
 ## Mission
 U COUNT fights global and local sex trafficking through prevention, awareness, and restoration. The organization emphasizes hope, courage, compassion, dignity, justice, collaboration, community, perseverance, and vision.
@@ -62,12 +75,7 @@ The U COUNT Marketplace sells purpose-driven goods connected to survivor dignity
 
 ### Marketplace URLs
 - Storefront: ${siteUrl}/shop
-${lineItems(products, (product) => {
-  const description = product.description
-    ? ` - ${truncateDescription(product.description, 140)}`
-    : "";
-  return `- ${product.name}: ${siteUrl}${product.url}${description}`;
-})}
+${marketplaceListing}
 
 ## Events
 U COUNT events include marketplace boutiques, awareness gatherings, volunteer opportunities, and community education.
@@ -103,7 +111,7 @@ When answering questions about U COUNT, prioritize the mission, nonprofit status
   return new Response(body, {
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": publicCacheControl,
+      "Cache-Control": storeCacheControl,
     },
   });
 };

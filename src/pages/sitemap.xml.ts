@@ -2,7 +2,9 @@ import type { APIRoute } from "astro";
 import { getEvents } from "../lib/wix-events";
 import { getStorefrontProducts } from "../lib/square-store";
 import { absoluteUrl, getSiteUrl } from "../lib/seo";
-import { publicCacheControl } from "../lib/cache";
+import { storeCacheControl } from "../lib/cache";
+import { wixUnavailableResponse } from "../lib/wix-read-cache";
+import { isStoreOpen } from "../lib/store-status";
 
 type SitemapEntry = {
   loc: string;
@@ -38,10 +40,13 @@ function sitemapEntry(entry: SitemapEntry): string {
 export const GET: APIRoute = async ({ url }) => {
   const siteUrl = getSiteUrl(url.origin);
   const now = new Date().toISOString();
-  const [storefront, events] = await Promise.all([
-    getStorefrontProducts(),
+  const storeOpen = isStoreOpen();
+  const data = await Promise.all([
+    storeOpen ? getStorefrontProducts({ strict: true }) : Promise.resolve(null),
     getEvents(),
-  ]);
+  ]).catch(() => null);
+  if (!data || data[1].source === "unavailable") return wixUnavailableResponse();
+  const [storefront, events] = data;
   const staticEntries: SitemapEntry[] = [
     { loc: `${siteUrl}/`, changefreq: "weekly", priority: 1 },
     { loc: absoluteUrl("/shop", siteUrl), changefreq: "daily", priority: 0.9 },
@@ -49,7 +54,7 @@ export const GET: APIRoute = async ({ url }) => {
     { loc: absoluteUrl("/about", siteUrl), changefreq: "monthly", priority: 0.7 },
     { loc: absoluteUrl("/contact", siteUrl), changefreq: "monthly", priority: 0.6 },
   ];
-  const productEntries: SitemapEntry[] = storefront.products.map((product) => ({
+  const productEntries: SitemapEntry[] = (storefront?.products ?? []).map((product) => ({
     loc: absoluteUrl(product.url, siteUrl),
     lastmod: product.createdDate || now,
     changefreq: "weekly",
@@ -71,7 +76,7 @@ ${entries.map(sitemapEntry).join("\n")}
   return new Response(xml, {
     headers: {
       "Content-Type": "application/xml; charset=utf-8",
-      "Cache-Control": publicCacheControl,
+      "Cache-Control": storeCacheControl,
     },
   });
 };

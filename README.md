@@ -79,10 +79,39 @@ Astro is configured with `output: "server"` and the Cloudflare adapter, so the
 marketplace, product pages, checkout API, and contact API render server-side on
 Cloudflare Workers. Cache durations are centralized in `src/lib/cache.ts`. Square
 catalog, Wix events, and Wix CMS reads are memoized in the serverless function
-process for 60 seconds. Wix CMS reads keep stale successful values for one hour if Wix is
-temporarily unavailable, and short-cache failures for 30 seconds so a Wix
-timeout does not cause every request to retry immediately. Page content sections
-are loaded once per page key and shared by `getPageSection()` calls.
+process for 60 seconds. A refresh gets up to four seconds to supply current content. After that,
+CMS, catalogue, and event reads use their last successful value for up to one
+hour. On a cold Worker with no saved value, pages use their existing local
+fallbacks. These are process-local caches, so values do not survive Worker
+replacement or move between data centers.
+
+Refreshes continue through Cloudflare `waitUntil()` after the response and save
+successful late results for later requests. A shared 20-second deadline aborts
+all HTTP requests in the refresh, including catalogue pagination. Failures back
+off for 30 seconds without replacing successful data. Each cache holds at most
+256 keys, including URL-supplied product and event slugs. Product detail reads
+used for checkout keep their original 60-second maximum age and fail closed
+when current stock cannot be read. Checkout and contact submissions never run
+as background refreshes or retry automatically. Their outbound Square and Wix
+calls time out after 20 seconds. Malformed form submissions return HTTP 400
+before Square or Wix is called.
+
+The homepage and marketplace share one catalogue read. Page content sections
+are loaded once per page key and shared by `getPageSection()` calls. Background
+updates affect later requests, not the HTML already sent to a visitor.
+
+Product lookup failures return an uncached HTTP 503 rather than a false 404.
+The sitemap and full AI reference also return HTTP 503 if a required source is
+unavailable, so a timeout cannot publish an empty catalogue as current data.
+Successful empty event lookups remove deleted events from the cache.
+
+The Cloudflare WAF custom rule "Block sensitive-file probes" blocks PHP paths,
+WordPress paths (`/wp-`), and common secret-file probes before they reach the
+Worker. The rule is managed in the Cloudflare dashboard, not in this repository.
+This site has no PHP runtime and no WordPress. Find the rule under Domains >
+ucountcampaign.org > Security > Security rules.
+The attack timeline and the limits of the available traffic evidence are
+recorded in [the investigation](docs/php-attack-performance-investigation.md).
 
 Public cached pages and generated routes send:
 
@@ -97,8 +126,13 @@ CMS and event images are still served by Wix with responsive `srcset` variants.
 ## Build
 
 ```sh
+pnpm test
+pnpm test:worker
+pnpm exec tsc --noEmit
 pnpm build
 ```
+
+The Worker integration test uses local fixtures and blocks external API calls.
 
 ## Deployment
 

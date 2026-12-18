@@ -1,6 +1,6 @@
 import { resizeWixImageUrl } from "./images";
-import { siteCacheTtlMs } from "./cache";
 import { getEnv } from "./runtime-env";
+import { createWixReadCache } from "./wix-read-cache";
 
 export type EventLifecycle = "upcoming" | "past";
 
@@ -13,7 +13,10 @@ export type EventItem = {
   title: string;
   eyebrow: string;
   summary: string;
+  // Plain text for metadata and structured data.
   description: string;
+  // Formatted description for the page body. Empty when Wix has no rich text.
+  descriptionBlocks: RichTextBlock[];
   startDateTime: string;
   endDateTime: string;
   dateLabel: string;
@@ -114,37 +117,8 @@ const marketplaceBoutiqueImageId = "dc65de_cbfbc80860444ed4bd8c9cec3ab039ef~mv2.
 const marketplaceBoutiqueImage = "/assets/events/ucount-marketplace-boutique-borderless.webp";
 const eventPlaceholderImage = "/assets/events/ucount-event-placeholder.webp";
 
-type EventCacheEntry<T> = {
-  expiresAt: number;
-  value: Promise<T>;
-};
-
-const eventCache = new Map<string, EventCacheEntry<unknown>>();
+const getCachedEventValue = createWixReadCache();
 let missingEventsCredentialsWarningShown = false;
-
-function getCachedEventValue<T>(key: string, load: () => Promise<T>): Promise<T> {
-  const now = Date.now();
-  const cachedValue = eventCache.get(key) as EventCacheEntry<T> | undefined;
-
-  if (cachedValue && cachedValue.expiresAt > now) {
-    return cachedValue.value;
-  }
-
-  const value = load().catch((error) => {
-    if (eventCache.get(key)?.value === value) {
-      eventCache.delete(key);
-    }
-
-    throw error;
-  });
-
-  eventCache.set(key, {
-    expiresAt: now + siteCacheTtlMs,
-    value,
-  });
-
-  return value;
-}
 
 function getEventsApiConfig() {
   const apiKey = getEnv("WIX_EVENTS_API_KEY") || getEnv("WIX_DATA_API_KEY");
@@ -164,11 +138,11 @@ function getEventsApiConfig() {
   return { apiKey, siteId };
 }
 
-async function wixEventsRequest(body: unknown): Promise<WixEvent[]> {
+async function wixEventsRequest(body: unknown, signal: AbortSignal): Promise<WixEvent[]> {
   const config = getEventsApiConfig();
 
   if (!config) {
-    return [];
+    throw new Error("Wix Events is not configured");
   }
 
   const response = await fetch("https://www.wixapis.com/events/v3/events/query", {
@@ -179,6 +153,7 @@ async function wixEventsRequest(body: unknown): Promise<WixEvent[]> {
       "wix-site-id": config.siteId,
     },
     body: JSON.stringify(body),
+    signal,
   });
   const text = await response.text();
   const data = text ? (JSON.parse(text) as WixEventsResponse) : {};
@@ -191,6 +166,9 @@ async function wixEventsRequest(body: unknown): Promise<WixEvent[]> {
     );
   }
 
+  if (data.events !== undefined && !Array.isArray(data.events)) {
+    throw new Error("Wix returned an invalid events list");
+  }
   return data.events ?? [];
 }
 
@@ -271,6 +249,101 @@ function textFromUnknown(value: unknown): string {
   }
 
   return "";
+}
+
+// One run of description text with the formatting Wix applied to it.
+export type RichTextSpan = {
+  text: string;
+  href?: string;
+  newTab?: boolean;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+};
+
+// A description block, rendered by components/RichText.astro. Each list item
+// holds its own blocks, so nested lists and multi-paragraph items keep their
+// structure. Images are not blocks here: the detail page shows the description
+// image separately.
+export type RichTextBlock =
+  | { type: "paragraph"; spans: RichTextSpan[] }
+  | { type: "list"; ordered: boolean; items: RichTextBlock[][] };
+
+// The subset of a Wix rich-content (Ricos) node that we read.
+type RicosNode = {
+  type?: string;
+  nodes?: RicosNode[];
+  textData?: {
+    text?: string;
+    decorations?: {
+      type?: string;
+      linkData?: { link?: { url?: string; target?: string } };
+    }[];
+  };
+};
+
+// Allow only link schemes that cannot run script.
+function safeHref(url: string | undefined): string | undefined {
+  const href = url?.trim();
+
+  return href && /^(https?:|mailto:|tel:)/i.test(href) ? href : undefined;
+}
+
+const childNodes = (node: RicosNode): RicosNode[] =>
+  Array.isArray(node.nodes) ? node.nodes : [];
+
+function richTextSpan(node: RicosNode): RichTextSpan {
+  const decorations = node.textData?.decorations ?? [];
+  const has = (type: string) => decorations.some((decoration) => decoration.type === type);
+  const link = decorations.find((decoration) => decoration.type === "LINK")?.linkData?.link;
+  const href = safeHref(link?.url);
+
+  return {
+    text: node.textData?.text ?? "",
+    href,
+    newTab: Boolean(href) && link?.target === "BLANK",
+    bold: has("BOLD"),
+    italic: has("ITALIC"),
+    underline: has("UNDERLINE"),
+  };
+}
+
+// Walks Ricos nodes into paragraphs and lists. A node with TEXT children
+// (paragraph, heading, code block) becomes a paragraph. Lists keep their items.
+// Any other container (blockquote, list item) contributes its child blocks.
+// Empty paragraphs (Wix's way of adding space) and images produce nothing.
+function richTextBlocks(nodes: RicosNode[]): RichTextBlock[] {
+  return nodes.flatMap((node): RichTextBlock[] => {
+    const children = childNodes(node);
+
+    if (node.type === "BULLETED_LIST" || node.type === "ORDERED_LIST") {
+      const items = children
+        .map((item) => richTextBlocks(childNodes(item)))
+        .filter((blocks) => blocks.length > 0);
+
+      return items.length > 0
+        ? [{ type: "list", ordered: node.type === "ORDERED_LIST", items }]
+        : [];
+    }
+
+    if (children.some((child) => child.type === "TEXT")) {
+      const spans = children
+        .filter((child) => child.type === "TEXT")
+        .map(richTextSpan)
+        .filter((span) => span.text);
+
+      return spans.some((span) => span.text.trim()) ? [{ type: "paragraph", spans }] : [];
+    }
+
+    return richTextBlocks(children);
+  });
+}
+
+// Formatted blocks for the Wix Events `description` rich content.
+function descriptionBlocks(value: unknown): RichTextBlock[] {
+  const nodes = (value as RicosNode | null)?.nodes;
+
+  return Array.isArray(nodes) ? richTextBlocks(nodes) : [];
 }
 
 type WixEventImageSource = {
@@ -612,7 +685,8 @@ function registrationLabel(event: WixEvent): string {
   return "Register";
 }
 
-function normalizeEvent(event: WixEvent): EventItem | null {
+function normalizeEvent(event: WixEvent | undefined): EventItem | null {
+  if (!event) return null;
   const id = event.id?.trim();
   const slug = event.slug?.trim();
   const title = event.title?.trim();
@@ -649,6 +723,7 @@ function normalizeEvent(event: WixEvent): EventItem | null {
     eyebrow: eventEyebrow(event),
     summary,
     description,
+    descriptionBlocks: descriptionBlocks(event.description),
     startDateTime: event.dateAndTimeSettings?.startDate ?? "",
     endDateTime:
       event.dateAndTimeSettings?.endDate ??
@@ -688,7 +763,7 @@ function eventSortDescending(left: EventItem, right: EventItem): number {
   return eventSortAscending(right, left);
 }
 
-async function queryUpcomingEvents(): Promise<WixEvent[]> {
+async function queryUpcomingEvents(signal: AbortSignal): Promise<WixEvent[]> {
   return wixEventsRequest({
     fields: ["DETAILS", "URLS", "TEXTS", "REGISTRATION"],
     query: {
@@ -696,10 +771,10 @@ async function queryUpcomingEvents(): Promise<WixEvent[]> {
       sort: [{ fieldName: "dateAndTimeSettings.startDate", order: "ASC" }],
       paging: { limit: 50, offset: 0 },
     },
-  });
+  }, signal);
 }
 
-async function queryPastEvents(): Promise<WixEvent[]> {
+async function queryPastEvents(signal: AbortSignal): Promise<WixEvent[]> {
   return wixEventsRequest({
     fields: ["DETAILS", "URLS", "TEXTS", "REGISTRATION"],
     query: {
@@ -707,15 +782,15 @@ async function queryPastEvents(): Promise<WixEvent[]> {
       sort: [{ fieldName: "dateAndTimeSettings.startDate", order: "DESC" }],
       paging: { limit: 50, offset: 0 },
     },
-  });
+  }, signal);
 }
 
 export async function getEvents(): Promise<EventsResult> {
   try {
-    return await getCachedEventValue("events:index", async () => {
+    return await getCachedEventValue("events:index", async (signal) => {
       const [upcomingRows, pastRows] = await Promise.all([
-        queryUpcomingEvents(),
-        queryPastEvents(),
+        queryUpcomingEvents(signal),
+        queryPastEvents(signal),
       ]);
       const upcomingEvents = upcomingRows
         .map(normalizeEvent)
@@ -755,19 +830,19 @@ export async function getEventBySlug(
   }
 
   try {
-    return await getCachedEventValue(`events:slug:${cleanSlug}`, async () => {
+    return await getCachedEventValue(`events:slug:${cleanSlug}`, async (signal) => {
       const rows = await wixEventsRequest({
         fields: ["DETAILS", "URLS", "TEXTS", "REGISTRATION"],
         query: {
           filter: { slug: { $eq: cleanSlug } },
           paging: { limit: 1, offset: 0 },
         },
-      });
+      }, signal);
 
       return normalizeEvent(rows[0]) ?? null;
     });
   } catch (error) {
     console.error(`Failed to load Wix Event ${cleanSlug}`, error);
-    return null;
+    throw error;
   }
 }

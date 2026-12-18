@@ -1,4 +1,6 @@
+import { waitUntil } from "cloudflare:workers";
 import { siteCacheTtlMs } from "./cache";
+import { createReadCache } from "./read-cache";
 import { getEnv } from "./runtime-env";
 
 /**
@@ -181,12 +183,22 @@ export type StoreProductDetail = StoreProductCard & {
 
 const defaultAllProductsUrl = "/shop";
 
-type StoreCacheEntry<T> = {
-  expiresAt: number;
-  value: Promise<T>;
-};
+/** `strict` reads throw instead of returning an empty catalog. */
+export type StoreReadOptions = { strict?: boolean };
 
-const storeCache = new Map<string, StoreCacheEntry<unknown>>();
+function createSquareReadCache(staleTtlMs?: number) {
+  return createReadCache({
+    background: waitUntil,
+    onError: (key, error) =>
+      console.error("Square read failed or exceeded its page budget", { key, error }),
+    staleTtlMs,
+  });
+}
+
+// Pages may show a catalog up to an hour old while Square is unavailable.
+const getCachedStoreValue = createSquareReadCache();
+// Product pages and checkout check stock, so never extend their 60-second TTL.
+const getCachedProductValue = createSquareReadCache(siteCacheTtlMs);
 
 const htmlEntities: Record<string, string> = {
   amp: "&",
@@ -204,30 +216,6 @@ const htmlEntities: Record<string, string> = {
   rdquo: '"',
   rsquo: "'",
 };
-
-function getCachedStoreValue<T>(key: string, load: () => Promise<T>): Promise<T> {
-  const now = Date.now();
-  const cachedValue = storeCache.get(key) as StoreCacheEntry<T> | undefined;
-
-  if (cachedValue && cachedValue.expiresAt > now) {
-    return cachedValue.value;
-  }
-
-  const value = load().catch((error) => {
-    if (storeCache.get(key)?.value === value) {
-      storeCache.delete(key);
-    }
-
-    throw error;
-  });
-
-  storeCache.set(key, {
-    expiresAt: now + siteCacheTtlMs,
-    value,
-  });
-
-  return value;
-}
 
 type SquareConfig = {
   accessToken: string;
@@ -258,12 +246,18 @@ function getSquareConfig(): SquareConfig | null {
   return { accessToken, locationId, baseUrl: SQUARE_BASE_URLS[environment] };
 }
 
+/**
+ * Calls the Square API. Reads pass the read cache's refresh signal so one
+ * deadline covers every page of a catalog read. Writes get a 20-second timeout.
+ */
 async function squareApiRequest<T>(
   config: SquareConfig,
   path: string,
-  body?: unknown,
+  body: unknown,
+  signal: AbortSignal,
 ): Promise<T> {
   const response = await fetch(`${config.baseUrl}${path}`, {
+    signal,
     method: body ? "POST" : "GET",
     headers: {
       Authorization: `Bearer ${config.accessToken}`,
@@ -779,7 +773,10 @@ type BatchRetrieveInventoryCountsResponse = {
   cursor?: string;
 };
 
-async function fetchCatalogObjects(config: SquareConfig): Promise<{
+async function fetchCatalogObjects(
+  config: SquareConfig,
+  signal: AbortSignal,
+): Promise<{
   items: SquareCatalogObject[];
   relatedById: Map<string, SquareCatalogObject>;
 }> {
@@ -787,19 +784,28 @@ async function fetchCatalogObjects(config: SquareConfig): Promise<{
   const relatedById = new Map<string, SquareCatalogObject>();
   let cursor: string | undefined;
 
+  // Square returns images and options as related objects but leaves out the
+  // categories in item_data.categories, so categories are searched directly.
   do {
     const result = await squareApiRequest<SearchCatalogObjectsResponse>(
       config,
       "/v2/catalog/search",
       {
-        object_types: ["ITEM"],
+        object_types: ["ITEM", "CATEGORY"],
         include_related_objects: true,
         limit: 100,
         ...(cursor ? { cursor } : {}),
       },
+      signal,
     );
 
-    items.push(...(result.objects ?? []));
+    for (const object of result.objects ?? []) {
+      if (object.type === "ITEM") {
+        items.push(object);
+      } else if (object.id) {
+        relatedById.set(object.id, object);
+      }
+    }
 
     for (const object of result.related_objects ?? []) {
       if (object.id) {
@@ -817,6 +823,7 @@ async function fetchCatalogObjects(config: SquareConfig): Promise<{
 async function fetchInventoryCounts(
   config: SquareConfig,
   variationIds: string[],
+  signal: AbortSignal,
 ): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
   const chunkSize = 500;
@@ -835,6 +842,7 @@ async function fetchInventoryCounts(
           states: ["IN_STOCK"],
           ...(cursor ? { cursor } : {}),
         },
+        signal,
       );
 
       for (const count of result.counts ?? []) {
@@ -931,14 +939,18 @@ function isStorefrontItem(item: SquareCatalogObject, locationId: string): boolea
   );
 }
 
-async function loadCatalog(config: SquareConfig): Promise<SquareCatalog> {
-  const { items, relatedById } = await fetchCatalogObjects(config);
+async function loadCatalog(
+  config: SquareConfig,
+  signal: AbortSignal,
+): Promise<SquareCatalog> {
+  const { items, relatedById } = await fetchCatalogObjects(config, signal);
   const availableItems = items.filter((item) =>
     isStorefrontItem(item, config.locationId),
   );
   const inventoryByVariationId = await fetchInventoryCounts(
     config,
     getTrackedVariationIds(availableItems, config.locationId),
+    signal,
   );
   const context: CatalogContext = {
     locationId: config.locationId,
@@ -992,14 +1004,15 @@ async function loadCatalog(config: SquareConfig): Promise<SquareCatalog> {
   };
 }
 
-function getCatalog(): Promise<SquareCatalog> | null {
-  const config = getSquareConfig();
+type CatalogCache = typeof getCachedStoreValue;
 
-  if (!config) {
-    return null;
-  }
-
-  return getCachedStoreValue("square-catalog", () => loadCatalog(config));
+/** Loads the shared catalog snapshot. Throws when Square is not configured. */
+function getCatalog(cache: CatalogCache = getCachedStoreValue): Promise<SquareCatalog> {
+  return cache("square:catalog", (signal) => {
+    const config = getSquareConfig();
+    if (!config) throw new Error("Square store is not configured");
+    return loadCatalog(config, signal);
+  });
 }
 
 function toCard(product: StoreProductDetail): StoreProductCard {
@@ -1043,14 +1056,8 @@ function featuredProductSort(a: StoreProductCard, b: StoreProductCard): number {
 export async function getFeaturedStoreProducts(
   limit = 6,
 ): Promise<StorefrontProducts> {
-  const catalogPromise = getCatalog();
-
-  if (!catalogPromise) {
-    return { products: [], allProductsUrl: defaultAllProductsUrl };
-  }
-
   try {
-    const catalog = await catalogPromise;
+    const catalog = await getCatalog();
 
     return {
       products: catalog.products
@@ -1067,15 +1074,11 @@ export async function getFeaturedStoreProducts(
   }
 }
 
-export async function getStorefrontProducts(): Promise<StorefrontProducts> {
-  const catalogPromise = getCatalog();
-
-  if (!catalogPromise) {
-    return { products: [], allProductsUrl: defaultAllProductsUrl, collections: [] };
-  }
-
+export async function getStorefrontProducts(
+  options?: StoreReadOptions,
+): Promise<StorefrontProducts> {
   try {
-    const catalog = await catalogPromise;
+    const catalog = await getCatalog();
 
     return {
       products: catalog.products.map(toCard).sort(featuredProductSort),
@@ -1084,21 +1087,20 @@ export async function getStorefrontProducts(): Promise<StorefrontProducts> {
     };
   } catch (error) {
     console.error("Failed to load Square storefront products", error);
+    if (options?.strict) throw error;
     return { products: [], allProductsUrl: defaultAllProductsUrl, collections: [] };
   }
 }
 
+/**
+ * Returns null for an unknown slug. Throws when Square cannot be read, so the
+ * product page answers 503 instead of a false 404 and checkout fails closed.
+ */
 export async function getStoreProductBySlug(
   slug: string,
 ): Promise<StoreProductDetail | null> {
-  const catalogPromise = getCatalog();
-
-  if (!catalogPromise) {
-    return null;
-  }
-
   try {
-    const catalog = await catalogPromise;
+    const catalog = await getCatalog(getCachedProductValue);
 
     return (
       catalog.productsBySlug.get(slug) ??
@@ -1107,7 +1109,7 @@ export async function getStoreProductBySlug(
     );
   } catch (error) {
     console.error(`Failed to load Square store product ${slug}`, error);
-    return null;
+    throw error;
   }
 }
 
@@ -1206,6 +1208,8 @@ export async function createCheckoutUrlForCart(
         ask_for_shipping_address: true,
       },
     },
+    // Square may accept the write before the response times out, so do not retry.
+    AbortSignal.timeout(20_000),
   );
   const checkoutUrl = result.payment_link?.url ?? result.payment_link?.long_url;
 

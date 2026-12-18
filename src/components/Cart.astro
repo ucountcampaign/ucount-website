@@ -136,20 +136,79 @@ const checkoutErrorMessage =
     maxQuantity: number | null;
   };
 
-  const root = document.querySelector("[data-cart-root]");
-  const drawer = document.querySelector<HTMLElement>("[data-cart-drawer]");
-  const overlay = document.querySelector<HTMLElement>("[data-cart-overlay]");
-  const itemsList = document.querySelector<HTMLElement>("[data-cart-items]");
-  const emptyState = document.querySelector<HTMLElement>("[data-cart-empty]");
-  const footer = document.querySelector<HTMLElement>("[data-cart-footer]");
-  const subtotalEl = document.querySelector<HTMLElement>("[data-cart-subtotal]");
-  const titleCountEl = document.querySelector<HTMLElement>("[data-cart-title-count]");
-  const payloadInput = document.querySelector<HTMLInputElement>("[data-cart-payload]");
-  const checkoutForm = document.querySelector<HTMLFormElement>("[data-cart-checkout-form]");
-  const checkoutButton = document.querySelector<HTMLButtonElement>("[data-cart-checkout]");
-  const checkoutLabel = document.querySelector<HTMLElement>("[data-cart-checkout-label]");
-  const checkoutError = document.querySelector<HTMLElement>("[data-cart-error]");
-  const template = document.querySelector<HTMLTemplateElement>("[data-cart-item-template]");
+  let root: HTMLElement | null = null;
+  let drawer: HTMLElement | null = null;
+  let overlay: HTMLElement | null = null;
+  let itemsList: HTMLElement | null = null;
+  let emptyState: HTMLElement | null = null;
+  let footer: HTMLElement | null = null;
+  let subtotalEl: HTMLElement | null = null;
+  let titleCountEl: HTMLElement | null = null;
+  let payloadInput: HTMLInputElement | null = null;
+  let checkoutForm: HTMLFormElement | null = null;
+  let checkoutButton: HTMLButtonElement | null = null;
+  let checkoutLabel: HTMLElement | null = null;
+  let checkoutError: HTMLElement | null = null;
+  let template: HTMLTemplateElement | null = null;
+
+  function syncCartDom() {
+    root = document.querySelector<HTMLElement>("[data-cart-root]");
+    drawer = root?.querySelector<HTMLElement>("[data-cart-drawer]") ?? null;
+    overlay = root?.querySelector<HTMLElement>("[data-cart-overlay]") ?? null;
+    itemsList = root?.querySelector<HTMLElement>("[data-cart-items]") ?? null;
+    emptyState = root?.querySelector<HTMLElement>("[data-cart-empty]") ?? null;
+    footer = root?.querySelector<HTMLElement>("[data-cart-footer]") ?? null;
+    subtotalEl = root?.querySelector<HTMLElement>("[data-cart-subtotal]") ?? null;
+    titleCountEl = root?.querySelector<HTMLElement>("[data-cart-title-count]") ?? null;
+    payloadInput = root?.querySelector<HTMLInputElement>("[data-cart-payload]") ?? null;
+    checkoutForm = root?.querySelector<HTMLFormElement>("[data-cart-checkout-form]") ?? null;
+    checkoutButton = root?.querySelector<HTMLButtonElement>("[data-cart-checkout]") ?? null;
+    checkoutLabel = root?.querySelector<HTMLElement>("[data-cart-checkout-label]") ?? null;
+    checkoutError = root?.querySelector<HTMLElement>("[data-cart-error]") ?? null;
+    template = document.querySelector<HTMLTemplateElement>("[data-cart-item-template]");
+
+    if (!root || root.dataset.cartRootBound === "true") {
+      return;
+    }
+
+    root.dataset.cartRootBound = "true";
+
+    root.querySelectorAll("[data-cart-close]").forEach((trigger) => {
+      trigger.addEventListener("click", (event) => {
+        const target = event.currentTarget as HTMLElement;
+        if (target.tagName !== "A") {
+          event.preventDefault();
+        }
+        closeDrawer();
+      });
+    });
+
+    overlay?.addEventListener("click", closeDrawer);
+
+    checkoutForm?.addEventListener("submit", (event) => {
+      const cart = readCart();
+      if (cart.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      if (payloadInput) {
+        payloadInput.value = JSON.stringify(
+          cart.map((item) => ({
+            productId: item.productId,
+            productSlug: item.productSlug,
+            variantId: item.variantId,
+            quantity: item.quantity,
+          })),
+        );
+      }
+      if (checkoutButton) {
+        checkoutButton.disabled = true;
+      }
+      if (checkoutLabel) {
+        checkoutLabel.textContent = "Starting checkout…";
+      }
+    });
+  }
 
   function readCart(): CartItem[] {
     try {
@@ -363,9 +422,10 @@ const checkoutErrorMessage =
   }
 
   function openDrawer() {
+    if (!drawer) return;
     if (checkoutError) checkoutError.hidden = true;
-    drawer?.classList.remove("translate-x-full");
-    drawer?.setAttribute("aria-hidden", "false");
+    drawer.classList.remove("translate-x-full");
+    drawer.setAttribute("aria-hidden", "false");
     overlay?.classList.remove("opacity-0", "pointer-events-none");
     document.body.style.overflow = "hidden";
   }
@@ -392,19 +452,8 @@ const checkoutErrorMessage =
     });
   }
 
+  syncCartDom();
   bindCartOpenButtons();
-
-  root?.querySelectorAll("[data-cart-close]").forEach((trigger) => {
-    trigger.addEventListener("click", (event) => {
-      const target = event.currentTarget as HTMLElement;
-      if (target.tagName !== "A") {
-        event.preventDefault();
-      }
-      closeDrawer();
-    });
-  });
-
-  overlay?.addEventListener("click", closeDrawer);
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && drawer?.getAttribute("aria-hidden") === "false") {
@@ -419,34 +468,11 @@ const checkoutErrorMessage =
     }
   });
 
-  checkoutForm?.addEventListener("submit", (event) => {
-    const cart = readCart();
-    if (cart.length === 0) {
-      event.preventDefault();
-      return;
-    }
-    if (payloadInput) {
-      payloadInput.value = JSON.stringify(
-        cart.map((item) => ({
-          productId: item.productId,
-          productSlug: item.productSlug,
-          variantId: item.variantId,
-          quantity: item.quantity,
-        })),
-      );
-    }
-    if (checkoutButton) {
-      checkoutButton.disabled = true;
-    }
-    if (checkoutLabel) {
-      checkoutLabel.textContent = "Starting checkout…";
-    }
-  });
-
   // Restore the checkout button when returning via back/forward cache,
   // which resurrects the page with the button still disabled.
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
+    syncCartDom();
     if (checkoutButton) {
       checkoutButton.disabled = false;
     }
@@ -473,6 +499,7 @@ const checkoutErrorMessage =
   });
 
   document.addEventListener("astro:page-load", () => {
+    syncCartDom();
     bindCartOpenButtons();
     render();
   });

@@ -1,5 +1,6 @@
 ---
 import BaseLayout from "../../layouts/BaseLayout.astro";
+import RichText from "../../components/RichText.astro";
 import SocialLinks from "../../components/SocialLinks.astro";
 import { cmsText, getPageSection, getSiteSettings, resolveSiteSettings } from "../../lib/wix-cms";
 import { getEventBySlug, getEvents } from "../../lib/wix-events";
@@ -12,14 +13,17 @@ import {
   truncateDescription,
 } from "../../lib/seo";
 import { setPublicCacheControl } from "../../lib/cache";
+import { wixUnavailableResponse } from "../../lib/wix-read-cache";
 
-const [siteSettings, eventAboutContent, moreEventsContent, event, eventsResult] = await Promise.all([
+const data = await Promise.all([
   getSiteSettings(),
   getPageSection("events", "event-about-intro"),
   getPageSection("events", "more-events-intro"),
   getEventBySlug(Astro.params.slug),
   getEvents(),
-]);
+]).catch(() => null);
+if (!data) return wixUnavailableResponse();
+const [siteSettings, eventAboutContent, moreEventsContent, event, eventsResult] = data;
 
 if (!event) {
   return Astro.redirect("/events");
@@ -196,9 +200,13 @@ const eventFocus = (
         <h2 class="font-display text-3xl font-bold text-neutral-900 lg:text-5xl">
           {event.title}
         </h2>
-        <p class="mt-6 text-lg leading-relaxed text-neutral-600">
-          {event.description || event.summary}
-        </p>
+        {event.descriptionBlocks.length > 0 ? (
+          <RichText blocks={event.descriptionBlocks} class="mt-6 space-y-5 text-lg leading-relaxed text-neutral-600" />
+        ) : (
+          <p class="mt-6 text-lg leading-relaxed text-neutral-600">
+            {event.description || event.summary}
+          </p>
+        )}
 
         {shouldShowDetailImage && (
           <div class={detailImageFrameClass}>
