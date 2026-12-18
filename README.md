@@ -163,7 +163,7 @@ After configuring the Square credentials (sandbox first, then production),
 validate these paths and flows:
 
 - `/shop` serves the Astro marketplace with the products from the Square catalog.
-- `/product-page/<slug>` serves the Astro product detail page for several Square products. Slugs derive from the Square item name.
+- `/product-page/<slug>` serves the Astro product detail page for several Square products. Slugs derive from the item's customer-facing name, or its item name when that is empty.
 - `/contact-us-1` redirects to `/contact`.
 - Checkout redirects to a Square-hosted payment link (`checkout.square.site`), not Astro's primary domain. In sandbox, Square's test card numbers complete the payment.
 - A product with options creates checkout with the selected variation and quantity.

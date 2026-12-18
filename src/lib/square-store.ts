@@ -65,6 +65,8 @@ type SquareItemVariationData = {
 
 type SquareItemData = {
   name?: string | null;
+  /** The dashboard's "Customer-facing name". */
+  buyer_facing_name?: string | null;
   description?: string | null;
   description_html?: string | null;
   description_plaintext?: string | null;
@@ -670,14 +672,22 @@ function getDescriptions(item: SquareCatalogObject): {
   return { card: truncateText(full, 96), full };
 }
 
+/**
+ * The name shoppers see. Square keeps an internal name (often a stock code,
+ * such as "Gita K #00503") and an optional customer-facing name.
+ */
+function getItemName(item: SquareCatalogObject): string {
+  return item.item_data?.buyer_facing_name?.trim() || item.item_data?.name?.trim() || "";
+}
+
 function mapProductDetail(
   item: SquareCatalogObject,
   slug: string,
   context: CatalogContext,
   optionValueNames: OptionValueNames,
 ): StoreProductDetail | null {
-  const name = item.item_data?.name?.trim();
-  const images = getProductImages(item, context, name ?? "");
+  const name = getItemName(item);
+  const images = getProductImages(item, context, name);
 
   // Match the previous storefront contract: cards require an id, a name, and
   // at least one image before they render.
@@ -903,7 +913,7 @@ function assignSlugs(
       continue;
     }
 
-    const base = slugifyName(item.item_data?.name?.trim() ?? "") || item.id.toLowerCase();
+    const base = slugifyName(getItemName(item)) || item.id.toLowerCase();
     const withSuffix = `${base}-${item.id.slice(-6).toLowerCase()}`;
     const slug = taken.has(base) ? (taken.has(withSuffix) ? item.id : withSuffix) : base;
 
