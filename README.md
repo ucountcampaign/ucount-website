@@ -21,17 +21,24 @@ Set separate server-only API keys for each Wix surface:
 
 Set the Square credentials for the marketplace:
 
-- `SQUARE_ACCESS_TOKEN` — a Square application access token with catalog,
-  inventory, and orders permissions. Create it at
-  https://developer.squareup.com in the account that owns the store.
+- `SQUARE_ACCESS_TOKEN` — a Square access token from the account that owns
+  the store. Create it at https://developer.squareup.com. A personal access
+  token has every permission. A scoped OAuth token needs `ITEMS_READ`,
+  `INVENTORY_READ`, `ORDERS_READ`, `ORDERS_WRITE`, and `PAYMENTS_WRITE`.
 - `SQUARE_LOCATION_ID` — the Square location whose stock and checkout the
   site uses (Square Dashboard → Account → Locations, or `GET /v2/locations`).
 - `SQUARE_ENVIRONMENT` — set to `sandbox` to point at
   `connect.squareupsandbox.com` with a sandbox token. Defaults to production.
 
-The shop degrades gracefully when the Square credentials are missing: pages
-render with an empty product grid and checkout returns to the shop with an
-error banner.
+When the Square credentials are missing or Square cannot be read, the shop
+page and the homepage show an empty product grid, and checkout returns to the
+shop with an error banner. Product pages, the sitemap, and the full AI
+reference (`/llms-full.txt`) return HTTP 503, so search engines do not drop
+products as deleted.
+
+Run `node scripts/sync-sandbox-catalog.ts` with `SQUARE_PRODUCTION_TOKEN` and
+`SQUARE_SANDBOX_TOKEN` set to copy the production test items into the sandbox.
+The script only reads from production. It replaces the sandbox catalog.
 
 Products need a name, at least one image (on the item or a variation), and a
 fixed price before they appear on the site; variable-price variations are

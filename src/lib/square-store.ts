@@ -40,6 +40,7 @@ type SquareItemOptionData = {
 
 type SquareLocationOverride = {
   location_id?: string;
+  pricing_type?: string;
   price_money?: SquareMoney;
   track_inventory?: boolean;
   sold_out?: boolean;
@@ -249,6 +250,17 @@ function getSquareConfig(): SquareConfig | null {
 }
 
 /**
+ * Reads an optional list from a Square response. A missing list is empty. A
+ * value that is not a list means a malformed response, so the read fails and
+ * the cache keeps its last good catalog.
+ */
+function listField<T>(value: T[] | undefined, name: string): T[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error(`Square returned a malformed ${name} list.`);
+  return value;
+}
+
+/**
  * Calls the Square API. Reads pass the read cache's refresh signal so one
  * deadline covers every page of a catalog read. Writes get a 20-second timeout.
  */
@@ -273,7 +285,11 @@ async function squareApiRequest<T>(
     ? (JSON.parse(text) as T & { errors?: SquareError[] })
     : ({} as T & { errors?: SquareError[] });
 
-  if (!response.ok) {
+  // A success status with an error body or no body is still a failure, so the
+  // read cache keeps its last good catalog instead of saving an empty one.
+  const isObject = typeof data === "object" && data !== null && !Array.isArray(data);
+
+  if (!response.ok || !text || !isObject || data.errors?.length) {
     const detail = data.errors?.[0]?.detail ?? data.errors?.[0]?.code;
 
     throw new Error(
@@ -343,16 +359,25 @@ function moneyValue(money: SquareMoney | undefined): number | null {
   return typeof money?.amount === "number" ? money.amount / 100 : null;
 }
 
-/** Variation price at the configured location; overrides win over the base. */
+/**
+ * Fixed variation price at the configured location; overrides win over the
+ * base. Returns undefined for variable pricing, including a location override
+ * that switches a fixed-price variation to variable pricing.
+ */
 function getVariationPriceMoney(
   variation: SquareCatalogObject | undefined,
   locationId: string,
 ): SquareMoney | undefined {
-  const override = variation?.item_variation_data?.location_overrides?.find(
+  const data = variation?.item_variation_data;
+  const override = data?.location_overrides?.find(
     (entry) => entry.location_id === locationId,
   );
 
-  return override?.price_money ?? variation?.item_variation_data?.price_money;
+  if ((override?.pricing_type ?? data?.pricing_type) === "VARIABLE_PRICING") {
+    return undefined;
+  }
+
+  return override?.price_money ?? data?.price_money;
 }
 
 /** URL slug derived from the product name; Square has no native slug field. */
@@ -415,16 +440,18 @@ function getProductImages(
   item: SquareCatalogObject,
   context: CatalogContext,
   name: string,
+  visibleVariantIds: Set<string>,
 ): StoreProductImage[] {
   const images: StoreProductImage[] = [];
   const imageIds = [
     ...(item.item_data?.image_ids ?? []),
-    // Variation-level images join the gallery so the product page can link
-    // gallery thumbnails to their variants (and so items whose only images
-    // live on variations still qualify for the storefront).
-    ...(item.item_data?.variations ?? []).flatMap(
-      (variation) => variation.item_variation_data?.image_ids ?? [],
-    ),
+    // Images of visible variations join the gallery so the product page can
+    // link gallery thumbnails to their variants (and so items whose only
+    // images live on variations still qualify for the storefront). Images of
+    // variations the shop cannot sell stay out.
+    ...(item.item_data?.variations ?? [])
+      .filter((variation) => variation.id && visibleVariantIds.has(variation.id))
+      .flatMap((variation) => variation.item_variation_data?.image_ids ?? []),
   ];
 
   for (const imageId of imageIds) {
@@ -464,9 +491,10 @@ function getVariationStock(
   const trackInventory = override?.track_inventory ?? data?.track_inventory;
 
   if (trackInventory) {
-    const quantity = variation.id
-      ? (context.inventoryByVariationId.get(variation.id) ?? 0)
-      : 0;
+    // Checkout sells whole units, so a fractional count below 1 is sold out.
+    const quantity = Math.floor(
+      variation.id ? (context.inventoryByVariationId.get(variation.id) ?? 0) : 0,
+    );
 
     return { inStock: quantity > 0, quantity: Math.max(0, quantity) };
   }
@@ -687,25 +715,34 @@ function mapProductDetail(
   optionValueNames: OptionValueNames,
 ): StoreProductDetail | null {
   const name = getItemName(item);
-  const images = getProductImages(item, context, name);
 
-  // Match the previous storefront contract: cards require an id, a name, and
-  // at least one image before they render.
-  if (!item.id || !name || !images.length) {
+  if (!item.id || !name) {
     return null;
   }
 
   const variants = mapVariants(item, context, optionValueNames, name, "");
   const visibleVariants = variants.filter((variant) => variant.visible);
+  const images = getProductImages(
+    item,
+    context,
+    name,
+    new Set(visibleVariants.map((variant) => variant.id)),
+  );
 
-  if (!visibleVariants.length) {
+  // Match the previous storefront contract: cards require an id, a name, a
+  // purchasable variation, and at least one image before they render.
+  if (!visibleVariants.length || !images.length) {
     return null;
   }
 
   const variationsById = new Map(
     (item.item_data?.variations ?? []).map((variation) => [variation.id, variation]),
   );
-  const priceMonies = visibleVariants
+  // Advertise the lowest price a shopper can buy now. A sold-out cheaper
+  // option must not set the card price or the structured-data offer.
+  const inStockVariants = visibleVariants.filter((variant) => variant.inStock);
+  const pricedVariants = inStockVariants.length ? inStockVariants : visibleVariants;
+  const priceMonies = pricedVariants
     .map((variant) =>
       getVariationPriceMoney(variationsById.get(variant.id), context.locationId),
     )
@@ -803,13 +840,14 @@ async function fetchCatalogObjects(
       {
         object_types: ["ITEM", "CATEGORY"],
         include_related_objects: true,
-        limit: 100,
+        // Square's maximum page size, so most catalogs load in one request.
+        limit: 1000,
         ...(cursor ? { cursor } : {}),
       },
       signal,
     );
 
-    for (const object of result.objects ?? []) {
+    for (const object of listField(result.objects, "objects")) {
       if (object.type === "ITEM") {
         items.push(object);
       } else if (object.id) {
@@ -817,7 +855,7 @@ async function fetchCatalogObjects(
       }
     }
 
-    for (const object of result.related_objects ?? []) {
+    for (const object of listField(result.related_objects, "related_objects")) {
       if (object.id) {
         relatedById.set(object.id, object);
       }
@@ -855,15 +893,19 @@ async function fetchInventoryCounts(
         signal,
       );
 
-      for (const count of result.counts ?? []) {
-        if (count.catalog_object_id && count.state === "IN_STOCK") {
+      // Square keeps one IN_STOCK count per variation and location. Ignore
+      // counts for other locations and keep the last value, so a repeated
+      // record cannot inflate stock.
+      for (const count of listField(result.counts, "counts")) {
+        if (
+          count.catalog_object_id &&
+          count.state === "IN_STOCK" &&
+          count.location_id === config.locationId
+        ) {
           const quantity = Number.parseFloat(count.quantity ?? "0");
 
           if (Number.isFinite(quantity)) {
-            counts.set(
-              count.catalog_object_id,
-              (counts.get(count.catalog_object_id) ?? 0) + quantity,
-            );
+            counts.set(count.catalog_object_id, quantity);
           }
         }
       }
@@ -968,10 +1010,15 @@ async function loadCatalog(
     inventoryByVariationId,
   };
   const optionValueNames = buildOptionValueNames(context);
-  const slugsByItemId = assignSlugs(availableItems);
+  // Only items that render take part in slug assignment, so a hidden draft
+  // with the same name cannot take the plain URL from a live product.
+  const renderableItems = availableItems.filter((item) =>
+    mapProductDetail(item, "", context, optionValueNames),
+  );
+  const slugsByItemId = assignSlugs(renderableItems);
   const products: StoreProductDetail[] = [];
 
-  for (const item of availableItems) {
+  for (const item of renderableItems) {
     const slug = item.id ? slugsByItemId.get(item.id) : undefined;
     const product = slug
       ? mapProductDetail(item, slug, context, optionValueNames)
@@ -1010,8 +1057,28 @@ async function loadCatalog(
     collections: [...collections.values()].sort((a, b) =>
       a.name.localeCompare(b.name),
     ),
-    productsBySlug: new Map(products.map((product) => [product.slug, product])),
+    productsBySlug: buildSlugIndex(products),
   };
+}
+
+/**
+ * Maps each canonical slug, plus a "<name>-<id suffix>" alias for every
+ * product. When two products share a name, the second one's URL uses that
+ * suffix. The alias keeps the URL working after the first product is
+ * archived and the second one takes over the plain slug.
+ */
+function buildSlugIndex(products: StoreProductDetail[]): Map<string, StoreProductDetail> {
+  const index = new Map(products.map((product) => [product.slug, product]));
+
+  for (const product of products) {
+    const alias = `${slugifyName(product.name)}-${product.id.slice(-6).toLowerCase()}`;
+
+    if (!index.has(alias)) {
+      index.set(alias, product);
+    }
+  }
+
+  return index;
 }
 
 type CatalogCache = typeof getCachedStoreValue;
@@ -1131,20 +1198,17 @@ export type CheckoutLineItemInput = {
 };
 
 /**
- * Resolves the purchasable Square variation for a cart line. Multi-variant
- * products require an explicit selection; single-variation products fall back
- * to their default variation.
+ * Resolves the purchasable Square variation for a cart line. Every line names
+ * its variation, single-variation products too, so a variation the seller
+ * replaced after the shopper added it is never swapped in at checkout.
  */
 function resolveCheckoutVariant(
   product: StoreProductDetail,
   variantId?: string,
 ): StoreProductVariant {
-  const visibleVariants = product.variants.filter((variant) => variant.visible);
   const variant = variantId
     ? product.variants.find((item) => item.id === variantId)
-    : visibleVariants.length === 1
-      ? visibleVariants[0]
-      : undefined;
+    : undefined;
 
   if (!variant) {
     throw new Error("Please select a product option.");
@@ -1157,23 +1221,48 @@ function resolveCheckoutVariant(
   return variant;
 }
 
-async function buildCheckoutLineItem(item: CheckoutLineItemInput) {
-  const product = await getStoreProductBySlug(item.productSlug);
+// Payment Link orders and the cart both cap each variation at 100 units.
+const MAX_CHECKOUT_QUANTITY = 100;
 
-  if (!product || product.id !== item.productId || !product.inStock) {
+/**
+ * Finds a cart line's product by its Square item ID, not its slug. Slugs come
+ * from names and can move to another product, but a saved cart line must
+ * always buy the item the shopper chose.
+ */
+async function resolveCheckoutLine(item: CheckoutLineItemInput) {
+  const catalog = await getCatalog(getCachedProductValue);
+  const product = catalog.products.find((entry) => entry.id === item.productId);
+
+  if (!product || !product.inStock) {
     throw new Error("This product is not available.");
   }
 
-  const variant = resolveCheckoutVariant(product, item.variantId);
+  return { variant: resolveCheckoutVariant(product, item.variantId), quantity: item.quantity };
+}
 
-  if (variant.quantity !== null && item.quantity > variant.quantity) {
-    throw new Error("The requested quantity is not available.");
+/**
+ * Builds Payment Link line items. Lines for the same variation merge first, so
+ * the stock check covers the total quantity, not each line alone.
+ */
+async function buildCheckoutLineItems(items: CheckoutLineItemInput[]) {
+  const lines = await Promise.all(items.map(resolveCheckoutLine));
+  const merged = new Map<string, { variant: StoreProductVariant; quantity: number }>();
+
+  for (const line of lines) {
+    const existing = merged.get(line.variant.id);
+    merged.set(line.variant.id, {
+      variant: line.variant,
+      quantity: (existing?.quantity ?? 0) + line.quantity,
+    });
   }
 
-  return {
-    catalog_object_id: variant.id,
-    quantity: String(item.quantity),
-  };
+  return [...merged.values()].map(({ variant, quantity }) => {
+    if (quantity > MAX_CHECKOUT_QUANTITY || (variant.quantity !== null && quantity > variant.quantity)) {
+      throw new Error("The requested quantity is not available.");
+    }
+
+    return { catalog_object_id: variant.id, quantity: String(quantity) };
+  });
 }
 
 type CreatePaymentLinkResponse = {
@@ -1196,7 +1285,7 @@ export async function createCheckoutUrlForCart(
     throw new Error("SQUARE_ACCESS_TOKEN or SQUARE_LOCATION_ID is not set.");
   }
 
-  const lineItems = await Promise.all(items.map(buildCheckoutLineItem));
+  const lineItems = await buildCheckoutLineItems(items);
   const result = await squareApiRequest<CreatePaymentLinkResponse>(
     config,
     "/v2/online-checkout/payment-links",
@@ -1228,10 +1317,4 @@ export async function createCheckoutUrlForCart(
   }
 
   return checkoutUrl;
-}
-
-export async function createCheckoutUrlForProduct(
-  item: CheckoutLineItemInput,
-): Promise<string> {
-  return createCheckoutUrlForCart([item]);
 }

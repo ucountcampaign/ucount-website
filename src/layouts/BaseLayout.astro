@@ -111,6 +111,7 @@ const jsonLd = [
   <link rel="preconnect" href="https://static.wixstatic.com" />
   <ClientRouter />
   <script>
+    import { CART_STORAGE_KEY, LEGACY_CART_STORAGE_KEYS } from "../lib/cart-storage";
     // Firefox does not start resource loads for <img> elements that
     // ClientRouter adopts from its inert DOMParser document; their requests
     // die as NS_BINDING_ABORTED and the images stay blank until a full
@@ -134,7 +135,9 @@ const jsonLd = [
 
       document.body.style.overflow = "";
       try {
-        window.localStorage.removeItem("ucount-cart");
+        [CART_STORAGE_KEY, ...LEGACY_CART_STORAGE_KEYS].forEach((key) =>
+          window.localStorage.removeItem(key),
+        );
       } catch {}
     }
 

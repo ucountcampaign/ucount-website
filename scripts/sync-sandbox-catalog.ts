@@ -4,18 +4,25 @@
  *
  * - Production is read only. The production client refuses every endpoint
  *   that is not in PRODUCTION_READS.
- * - The sandbox catalog is replaced. Every sandbox item, category and image is
- *   deleted, then the test items are copied in.
+ * - The sandbox catalog is replaced. The script reads production and
+ *   downloads every image first, then deletes every sandbox item, category and
+ *   image, then copies the test items in. It stops on any Square error.
  * - "Test items" are the items in any category whose name starts with
  *   CATEGORY_PREFIX (default "BEE'S TEST"). The copy keeps their other
  *   categories, images, variations, prices, archive state, website visibility
  *   and IN_STOCK counts. Sales channels are not copied: the sandbox has none.
+ *   Square ignores writes to "sold out", so a variation sold out in
+ *   production gets inventory tracking and a sandbox stock of zero instead.
  *
  * Usage (tokens are in the 1Password item "Square API | UCOUNT"):
  *   SQUARE_PRODUCTION_TOKEN=... SQUARE_SANDBOX_TOKEN=... \
  *     node scripts/sync-sandbox-catalog.ts
  */
 
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { openAsBlob, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import process from "node:process";
 
 const API_VERSION = "2026-07-15";
@@ -27,7 +34,13 @@ const PRODUCTION_READS = new Set([
 ]);
 
 type Money = { amount: number; currency: string };
-type LocationOverride = { location_id: string; track_inventory?: boolean | null; sold_out?: boolean | null };
+type LocationOverride = {
+  location_id: string;
+  pricing_type?: string;
+  price_money?: Money;
+  track_inventory?: boolean | null;
+  sold_out?: boolean | null;
+};
 type Presence = {
   present_at_all_locations?: boolean;
   present_at_location_ids?: string[];
@@ -70,7 +83,7 @@ type CatalogObject = Presence & {
   image_data?: { name?: string; url?: string; caption?: string };
 };
 type SearchResponse = { objects?: CatalogObject[]; related_objects?: CatalogObject[]; cursor?: string };
-type InventoryCount = { catalog_object_id: string; quantity: string; state: string };
+type InventoryCount = { catalog_object_id: string; location_id: string; quantity: string; state: string };
 
 function requireEnv(name: string): string {
   const value = process.env[name]?.trim();
@@ -91,7 +104,11 @@ function squareClient(host: string, token: string, allowed?: Set<string>) {
       signal: AbortSignal.timeout(30_000),
     });
     const data = (await response.json()) as T & { errors?: { code: string; detail?: string }[] };
-    if (!response.ok) throw new Error(`${path}: ${JSON.stringify(data.errors ?? response.status)}`);
+    const isObject = typeof data === "object" && data !== null && !Array.isArray(data);
+    // Square can report errors in a success response, for example in a batch.
+    if (!response.ok || !isObject || data.errors?.length) {
+      throw new Error(`${path}: ${JSON.stringify(data.errors ?? response.status)}`);
+    }
     return data;
   }
 
@@ -154,18 +171,60 @@ for (const item of items) {
   addCategory(item.item_data?.reporting_category?.id);
 }
 
+if (!items.length) throw new Error(`No production items are in a "${CATEGORY_PREFIX}" category. The sandbox is unchanged.`);
+
 const variations = items.flatMap((item) => item.item_data?.variations ?? []);
+const productionOverride = (variation: CatalogObject) =>
+  variation.item_variation_data?.location_overrides?.find((override) => override.location_id === productionLocation);
+// The location override wins over the variation's own tracking flag, as in the storefront.
 const trackedVariationIds = variations
-  .filter((variation) => variation.item_variation_data?.track_inventory)
+  .filter((variation) => productionOverride(variation)?.track_inventory ?? variation.item_variation_data?.track_inventory)
   .map((variation) => variation.id);
+const soldOutVariationIds = new Set(
+  variations.filter((variation) => productionOverride(variation)?.sold_out).map((variation) => variation.id),
+);
 const counts: InventoryCount[] = [];
 for (const ids of chunks(trackedVariationIds, 500)) {
-  const page = await production.call<{ counts?: InventoryCount[] }>("/v2/inventory/counts/batch-retrieve", {
-    catalog_object_ids: ids,
-    location_ids: [productionLocation],
-    states: ["IN_STOCK"],
-  });
-  counts.push(...(page.counts ?? []));
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  do {
+    const page: { counts?: InventoryCount[]; cursor?: string } = await production.call(
+      "/v2/inventory/counts/batch-retrieve",
+      { catalog_object_ids: ids, location_ids: [productionLocation], states: ["IN_STOCK"], ...(cursor ? { cursor } : {}) },
+    );
+    // Keep only this location's counts, as the storefront does.
+    counts.push(...(page.counts ?? []).filter((count) => count.location_id === productionLocation));
+    cursor = page.cursor;
+    if (cursor && seenCursors.has(cursor)) throw new Error("Square repeated an inventory page cursor. The sandbox is unchanged.");
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+}
+
+// Download every image to disk before the sandbox changes, so a failed
+// download leaves the sandbox as it was. Files on disk keep memory use flat.
+const imageIds = new Set(
+  items.flatMap((item) => [
+    ...(item.item_data?.image_ids ?? []),
+    ...(item.item_data?.variations ?? []).flatMap((variation) => variation.item_variation_data?.image_ids ?? []),
+  ]),
+);
+const downloadDir = await mkdtemp(join(tmpdir(), "square-sandbox-images-"));
+process.on("exit", () => rmSync(downloadDir, { recursive: true, force: true }));
+const downloads: { imageId: string; image: CatalogObject; filePath: string; contentType: string; fileName: string }[] = [];
+for (const imageId of imageIds) {
+  const image = imagesById.get(imageId);
+  const url = image?.image_data?.url;
+  if (!image || !url) throw new Error(`Image ${imageId} has no URL in production. The sandbox is unchanged.`);
+  const download = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+  if (!download.ok) throw new Error(`Image download failed for ${imageId}: ${download.status}. The sandbox is unchanged.`);
+  const bytes = new Uint8Array(await download.arrayBuffer());
+  const contentType = download.headers.get("content-type")?.split(";")[0].trim() ?? "";
+  if (!bytes.length || !contentType.startsWith("image/")) {
+    throw new Error(`Image ${imageId} downloaded empty or not as an image. The sandbox is unchanged.`);
+  }
+  const filePath = join(downloadDir, `${downloads.length}`);
+  await writeFile(filePath, bytes);
+  downloads.push({ imageId, image, filePath, contentType, fileName: new URL(url).pathname.split("/").pop() || "image.jpg" });
 }
 
 // 2. Empty the sandbox catalog.
@@ -176,36 +235,22 @@ for (const ids of chunks(existing, 200)) {
 
 // 3. Upload each image once, unattached, so items and variations can share it.
 const sandboxImageIds = new Map<string, string>();
-const imageIds = new Set(
-  items.flatMap((item) => [
-    ...(item.item_data?.image_ids ?? []),
-    ...(item.item_data?.variations ?? []).flatMap((variation) => variation.item_variation_data?.image_ids ?? []),
-  ]),
-);
-for (const imageId of imageIds) {
-  const image = imagesById.get(imageId);
-  const url = image?.image_data?.url;
-  if (!url) {
-    console.warn(`Skipping image ${imageId}: production returned no URL.`);
-    continue;
-  }
-  const download = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-  if (!download.ok) throw new Error(`Image download failed for ${imageId}: ${download.status}`);
+for (const { imageId, image, filePath, contentType, fileName } of downloads) {
   const form = new FormData();
   const request = {
     idempotency_key: crypto.randomUUID(),
     image: { type: "IMAGE", id: "#image", image_data: { name: image.image_data?.name, caption: image.image_data?.caption } },
   };
   form.append("request", new Blob([JSON.stringify(request)], { type: "application/json" }));
-  form.append("image_file", await download.blob(), new URL(url).pathname.split("/").pop() || "image.jpg");
+  form.append("image_file", await openAsBlob(filePath, { type: contentType }), fileName);
   const response = await fetch(`https://${sandbox.host}/v2/catalog/images`, {
     method: "POST",
     headers: sandbox.headers,
     body: form,
     signal: AbortSignal.timeout(60_000),
   });
-  const data = (await response.json()) as { image?: { id: string }; errors?: unknown };
-  if (!response.ok || !data.image) throw new Error(`Image upload failed for ${imageId}: ${JSON.stringify(data.errors)}`);
+  const data = (await response.json()) as { image?: { id: string }; errors?: unknown[] };
+  if (!response.ok || !data.image || data.errors?.length) throw new Error(`Image upload failed for ${imageId}: ${JSON.stringify(data.errors)}`);
   sandboxImageIds.set(imageId, data.image.id);
 }
 
@@ -267,12 +312,19 @@ const itemObjects = items.map((item) => {
             sellable: v.sellable,
             stockable: v.stockable,
             image_ids: mapImages(v.image_ids),
+            // "sold_out" is read only in Square, so it is mirrored as zero stock below.
             location_overrides: v.location_overrides
               ?.filter((override) => override.location_id === productionLocation)
               .map((override) => ({
                 location_id: sandboxLocation,
-                ...(override.track_inventory != null ? { track_inventory: override.track_inventory } : {}),
-                ...(override.sold_out != null ? { sold_out: override.sold_out } : {}),
+                ...(override.pricing_type ? { pricing_type: override.pricing_type } : {}),
+                ...(override.price_money ? { price_money: override.price_money } : {}),
+                // A sold-out variation needs tracking so its zero stock shows as sold out.
+                ...(override.sold_out
+                  ? { track_inventory: true }
+                  : override.track_inventory != null
+                    ? { track_inventory: override.track_inventory }
+                    : {}),
               })),
           },
         };
@@ -286,24 +338,27 @@ const upsert = await sandbox.call<{ id_mappings?: { client_object_id: string; ob
   { idempotency_key: crypto.randomUUID(), batches: [{ objects: [...categoryObjects, ...itemObjects] }] },
 );
 const sandboxIds = new Map(upsert.id_mappings?.map((mapping) => [mapping.client_object_id, mapping.object_id]));
+const expectedRefs = [...categoryObjects, ...itemObjects, ...variations.map((variation) => ({ id: ref(variation.id) }))];
+const unmapped = expectedRefs.filter((object) => !sandboxIds.has(object.id)).map((object) => object.id);
+if (unmapped.length) throw new Error(`Square did not create ${unmapped.length} objects: ${unmapped.join(", ")}`);
 
 // 5. Set sandbox stock to the production IN_STOCK counts.
 const occurredAt = new Date().toISOString();
-const changes = counts.flatMap((count) => {
-  const catalogObjectId = sandboxIds.get(ref(count.catalog_object_id));
-  return catalogObjectId
-    ? [{
-        type: "PHYSICAL_COUNT",
-        physical_count: {
-          catalog_object_id: catalogObjectId,
-          state: "IN_STOCK",
-          location_id: sandboxLocation,
-          quantity: count.quantity,
-          occurred_at: occurredAt,
-        },
-      }]
-    : [];
-});
+// Square allows negative stock, but a physical count cannot be negative.
+const quantityByVariation = new Map(
+  counts.map((count) => [count.catalog_object_id, String(Math.max(0, Number(count.quantity) || 0))]),
+);
+for (const variationId of soldOutVariationIds) quantityByVariation.set(variationId, "0");
+const changes = [...quantityByVariation].map(([variationId, quantity]) => ({
+  type: "PHYSICAL_COUNT",
+  physical_count: {
+    catalog_object_id: sandboxIds.get(ref(variationId)),
+    state: "IN_STOCK",
+    location_id: sandboxLocation,
+    quantity,
+    occurred_at: occurredAt,
+  },
+}));
 for (const batch of chunks(changes, 100)) {
   await sandbox.call("/v2/inventory/changes/batch-create", { idempotency_key: crypto.randomUUID(), changes: batch });
 }
@@ -312,6 +367,7 @@ console.log(
   [
     `Removed ${existing.length} sandbox objects.`,
     `Copied ${items.length} items, ${variations.length} variations, ${categoryObjects.length} categories, ${sandboxImageIds.size} images and ${changes.length} stock counts.`,
+    ...(soldOutVariationIds.size ? [`Set ${soldOutVariationIds.size} sold-out variations to zero stock.`] : []),
     ...items.map((item) => `  - ${item.item_data?.name}${item.item_data?.is_archived ? " (archived)" : ""}`),
   ].join("\n"),
 );
