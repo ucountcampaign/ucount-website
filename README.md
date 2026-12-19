@@ -159,6 +159,21 @@ For a local production-like preview, build first and then run:
 pnpm preview
 ```
 
+### Dev Worker
+
+`ucount-website-preview` is a separate dev Worker at
+https://ucount-website-preview.u-count.workers.dev. Workers Builds deploys it on
+every push to its production branch. The store is open there, and Square points
+at the sandbox. Its settings are the `preview` environment in `wrangler.jsonc`.
+Its build command selects that environment:
+
+```sh
+CLOUDFLARE_ENV=preview pnpm build
+```
+
+The dev Worker's secrets (the sandbox `SQUARE_ACCESS_TOKEN` and `WIX_DATA_API_KEY`)
+are set on that Worker only. They do not come from the repository.
+
 Add the same server-side environment variables in Cloudflare Workers as needed.
 Set `PUBLIC_SITE_URL` to the canonical production origin.
 

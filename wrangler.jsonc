@@ -17,6 +17,19 @@
       "persist": true,
       "head_sampling_rate": 1
     }
+  },
+  "env": {
+    // The dev Worker `ucount-website-preview`: the store is open and Square
+    // points at the sandbox. Workers Builds builds it with
+    // CLOUDFLARE_ENV=preview. Its secrets (sandbox SQUARE_ACCESS_TOKEN,
+    // WIX_DATA_API_KEY) are set on that Worker, never here.
+    "preview": {
+      "vars": {
+        "STORE_MODE": "open",
+        "SQUARE_ENVIRONMENT": "sandbox",
+        "SQUARE_LOCATION_ID": "L1NC3DMJKYY13"
+      }
+    }
   }
   // Non-secret Wix identifiers (site id, contact form id and field targets)
   // live in src/lib/wix-config.ts. Privileged API keys are Worker secrets.
