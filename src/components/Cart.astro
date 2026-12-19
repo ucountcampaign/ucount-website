@@ -33,6 +33,10 @@ const checkoutErrorMessage =
       </button>
     </header>
 
+    <p data-cart-notice role="status" class="mx-6 mt-4 rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 text-sm text-neutral-600" hidden>
+      Some items sold out or are no longer available, so they were removed from your cart.
+    </p>
+
     <div class="flex-1 overflow-y-auto px-6">
       <div data-cart-empty class="flex h-full flex-col items-center justify-center py-16 text-center" hidden>
         <div class="flex h-16 w-16 items-center justify-center rounded-full bg-ember-50 text-ember-brand">
@@ -117,7 +121,7 @@ const checkoutErrorMessage =
 </template>
 
 <script>
-  const STORAGE_KEY = "ucount-cart";
+  import { CART_STORAGE_KEY as STORAGE_KEY, LEGACY_CART_STORAGE_KEYS } from "../lib/cart-storage";
   const MAX_QUANTITY = 100;
 
   type CartItem = {
@@ -149,6 +153,7 @@ const checkoutErrorMessage =
   let checkoutButton: HTMLButtonElement | null = null;
   let checkoutLabel: HTMLElement | null = null;
   let checkoutError: HTMLElement | null = null;
+  let cartNotice: HTMLElement | null = null;
   let template: HTMLTemplateElement | null = null;
 
   function syncCartDom() {
@@ -165,6 +170,7 @@ const checkoutErrorMessage =
     checkoutButton = root?.querySelector<HTMLButtonElement>("[data-cart-checkout]") ?? null;
     checkoutLabel = root?.querySelector<HTMLElement>("[data-cart-checkout-label]") ?? null;
     checkoutError = root?.querySelector<HTMLElement>("[data-cart-error]") ?? null;
+    cartNotice = root?.querySelector<HTMLElement>("[data-cart-notice]") ?? null;
     template = document.querySelector<HTMLTemplateElement>("[data-cart-item-template]");
 
     if (!root || root.dataset.cartRootBound === "true") {
@@ -212,6 +218,7 @@ const checkoutErrorMessage =
 
   function readCart(): CartItem[] {
     try {
+      LEGACY_CART_STORAGE_KEYS.forEach((key) => window.localStorage.removeItem(key));
       const raw = window.localStorage.getItem(STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
       return Array.isArray(parsed) ? parsed.filter(isValidItem) : [];
@@ -328,7 +335,7 @@ const checkoutErrorMessage =
       }
 
       const atMax =
-        typeof item.maxQuantity === "number" && item.quantity >= item.maxQuantity;
+        item.quantity >= Math.min(item.maxQuantity ?? MAX_QUANTITY, MAX_QUANTITY);
       const incrementButton = node.querySelector<HTMLButtonElement>(
         "[data-cart-item-increment]",
       );
@@ -421,8 +428,72 @@ const checkoutErrorMessage =
     openDrawer();
   }
 
+  type CartVariantDetails = {
+    price: string;
+    priceValue: number | null;
+    inStock: boolean;
+    quantity: number | null;
+  };
+
+  // The endpoint accepts this many IDs per request.
+  const REFRESH_BATCH_SIZE = 100;
+  let refreshSequence = 0;
+
+  /**
+   * Replaces saved prices and stock limits with current values, so the cart
+   * never shows an old price, and removes lines that sold out or left the
+   * shop. On a failed request the cart keeps its saved values; checkout still
+   * uses Square's current prices.
+   */
+  async function refreshCart() {
+    const variantIds = [...new Set(readCart().map((item) => item.variantId).filter(Boolean))];
+    if (!variantIds.length) return;
+    const sequence = ++refreshSequence;
+
+    try {
+      const batches = Array.from({ length: Math.ceil(variantIds.length / REFRESH_BATCH_SIZE) }, (_, index) =>
+        variantIds.slice(index * REFRESH_BATCH_SIZE, (index + 1) * REFRESH_BATCH_SIZE),
+      );
+      const responses = await Promise.all(
+        batches.map(async (ids) => {
+          const response = await fetch(`/api/cart?variants=${encodeURIComponent(ids.join(","))}`);
+          if (!response.ok) throw new Error(`Cart refresh failed: ${response.status}`);
+          return (await response.json()) as { open?: boolean; variants?: Record<string, CartVariantDetails> };
+        }),
+      );
+      // Ignore a refresh that a newer one replaced, and skip when the shop is closed.
+      if (sequence !== refreshSequence || responses.some((result) => !result.open || !result.variants)) return;
+      const variants = Object.assign({}, ...responses.map((result) => result.variants));
+
+      // Read again: the shopper may have changed the cart during the request.
+      // Lines added during the request are kept as they are.
+      const requested = new Set(variantIds);
+      const cart = readCart().filter((item) => {
+        const current = variants[item.variantId];
+        return !requested.has(item.variantId) || Boolean(current?.inStock);
+      });
+      const removedCount = readCart().length - cart.length;
+
+      for (const item of cart) {
+        const current = variants[item.variantId];
+        if (!current) continue;
+        if (current.price) item.price = current.price;
+        if (typeof current.priceValue === "number") item.priceValue = current.priceValue;
+        item.maxQuantity = typeof current.quantity === "number" ? current.quantity : null;
+        item.quantity = clampQuantity(item.quantity, item.maxQuantity);
+      }
+      writeCart(cart);
+      if (cartNotice && removedCount > 0) cartNotice.hidden = false;
+      render();
+    } catch {
+      // Keep the saved values when the refresh fails.
+    }
+  }
+
   function openDrawer() {
     if (!drawer) return;
+    if (cartNotice) cartNotice.hidden = true;
+    void refreshCart();
     if (checkoutError) checkoutError.hidden = true;
     drawer.classList.remove("translate-x-full");
     drawer.setAttribute("aria-hidden", "false");

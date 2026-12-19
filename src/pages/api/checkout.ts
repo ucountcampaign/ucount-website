@@ -2,7 +2,7 @@ import type { APIRoute } from "astro";
 import {
   createCheckoutUrlForCart,
   type CheckoutLineItemInput,
-} from "../../lib/wix-store";
+} from "../../lib/square-store";
 import { isStoreOpen } from "../../lib/store-status";
 
 function getString(formData: FormData, key: string): string {
@@ -18,7 +18,9 @@ function getQuantity(value: unknown): number {
     return 1;
   }
 
-  return Math.min(100, Math.max(1, quantity));
+  // No upper clamp: checkout rejects totals above 100 units instead of
+  // quietly selling fewer than the shopper asked for.
+  return Math.max(1, quantity);
 }
 
 function parseCartItems(raw: string): CheckoutLineItemInput[] {
@@ -112,7 +114,7 @@ export const POST: APIRoute = async ({ request, redirect }) => {
 
     return redirect(checkoutUrl, 303);
   } catch (error) {
-    console.error("Failed to create Wix checkout", error);
+    console.error("Failed to create Square checkout", error);
     return redirect(fallbackPath, 303);
   }
 };

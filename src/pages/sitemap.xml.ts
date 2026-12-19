@@ -1,6 +1,6 @@
 import type { APIRoute } from "astro";
 import { getEvents } from "../lib/wix-events";
-import { getStorefrontProducts } from "../lib/wix-store";
+import { getStorefrontProducts } from "../lib/square-store";
 import { absoluteUrl, getSiteUrl } from "../lib/seo";
 import { storeCacheControl } from "../lib/cache";
 import { wixUnavailableResponse } from "../lib/wix-read-cache";

@@ -9,11 +9,13 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 type CmsResult = { elapsed: number; settings: { siteName: string }; section: { title: string } };
+type CardResult = { slug: string; name: string; price: string; inStock: boolean };
 type CatalogResult = {
-  home: { products: { slug: string }[]; collections: { name: string }[] };
-  shop: { products: { slug: string }[] };
+  home: { products: CardResult[]; collections: { name: string }[] };
+  shop: { products: CardResult[] };
   calls: Record<string, number>;
 };
+type ProductResult = { id: string; name: string; price: string; images: { url: string }[]; variants: { id: string; quantity: number | null }[] };
 type TimedResult = { elapsed: number; value: string };
 
 test("Cloudflare retains late Wix refreshes and rejects malformed form posts before Wix calls", { timeout: 45000 }, async (t) => {
@@ -25,7 +27,7 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
     compatibility_date: "2026-04-15",
     define: { "import.meta.env": "{}" },
     alias: { "astro:middleware": fileURLToPath(new URL("../node_modules/astro/dist/core/middleware/index.js", import.meta.url)) },
-    vars: { WIX_DATA_API_KEY: "local-fixture-key", WIX_STORES_API_KEY: "local-fixture-key", WIX_EVENTS_API_KEY: "local-fixture-key", WIX_FORMS_API_KEY: "local-fixture-key", STORE_MODE: "open" },
+    vars: { WIX_DATA_API_KEY: "local-fixture-key", SQUARE_ACCESS_TOKEN: "local-fixture-key", SQUARE_LOCATION_ID: "fixture-location", WIX_EVENTS_API_KEY: "local-fixture-key", WIX_FORMS_API_KEY: "local-fixture-key", STORE_MODE: "open" },
   }));
   const child = spawn(process.execPath, [
     fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url)),
@@ -74,7 +76,7 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
   const catalog = await get<CatalogResult>("/catalog");
   assert.equal(catalog.home.products[0].slug, "fixture-product");
   assert.equal(catalog.shop.products[0].slug, "fixture-product");
-  assert.equal(catalog.calls["/stores-reader/v1/products/query-platformized"], 2);
+  assert.equal(catalog.calls["/v2/catalog/search"], 2);
   const calls = await get<Record<string, number>>("/stats");
   for (const path of ["/api/contact", "/api/checkout"]) {
     const invalid: Response = await fetch(origin + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
@@ -87,9 +89,58 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
   const sent = await submit("/api/contact", { firstName: "Fixture", email: "fixture@example.test", message: "Local test" });
   assert.equal(sent.status, 303);
   assert.equal(sent.headers.get("location"), "/contact?status=sent");
-  const cart = await submit("/api/checkout", { productId: "fixture-product", productSlug: "fixture-product", quantity: "1" });
+  const cart = await submit("/api/checkout", { productId: "fixture-product", productSlug: "fixture-product", variantId: "fixture-variation", quantity: "1" });
   assert.equal(cart.status, 303);
-  assert.equal(cart.headers.get("location"), "https://checkout.ucountcampaign.org/checkout?checkoutId=fixture");
+  assert.equal(cart.headers.get("location"), "https://square.link/u/fixture");
+
+  // Square catalog rules: customer-facing name, in-stock price, and options
+  // that a Payment Link cannot sell.
+  const scarf = catalog.shop.products.find((product) => product.slug === "fixture-scarf");
+  assert.deepEqual(scarf && { name: scarf.name, price: scarf.price, inStock: scarf.inStock }, { name: "Fixture Scarf", price: "$20.00", inStock: true });
+  const scarfPage = await get<ProductResult>("/product?slug=fixture-scarf");
+  assert.deepEqual(scarfPage.variants.map((variant) => [variant.id, variant.quantity]), [["scarf-cheap", 0], ["scarf-dear", 4], ["scarf-hidden", 3], ["scarf-untracked", null]]);
+  assert.ok(scarfPage.images.every((image) => !image.url.endsWith("/hidden.jpg")), "hidden option image stays out of the gallery");
+  // The name-plus-ID alias keeps a product reachable if its plain slug moves.
+  assert.equal((await get<ProductResult>("/product?slug=fixture-product-roduct")).id, "fixture-product");
+
+  // Checkout checks the total per variation, requires a variation, and counts
+  // only this location's stock.
+  const paymentLinks = () => get<Record<string, number>>("/stats").then((stats) => stats["/v2/online-checkout/payment-links"] ?? 0);
+  const linksBefore = await paymentLinks();
+  const line = (variantId: string | undefined, quantity: number, productSlug = "fixture-product") =>
+    ({ productId: productSlug, productSlug, ...(variantId ? { variantId } : {}), quantity });
+  for (const lines of [
+    [line("fixture-variation", 3), line("fixture-variation", 3)],
+    [line("scarf-untracked", 100, "fixture-scarf"), line("scarf-untracked", 1, "fixture-scarf")],
+    [line("scarf-untracked", 101, "fixture-scarf")],
+    [line(undefined, 1)],
+    [line("scarf-dear", 5, "fixture-scarf")],
+    [line("scarf-variable", 1, "fixture-scarf")],
+  ]) {
+    const rejected = await submit("/api/checkout", { cart: JSON.stringify(lines) });
+    assert.equal(rejected.headers.get("location"), "/shop?checkout=error", JSON.stringify(lines));
+  }
+  assert.equal(await paymentLinks(), linksBefore);
+  // The cart refreshes saved lines with current prices and stock. Hidden and
+  // unknown variations are left out.
+  const cartResponse = await fetch(origin + "/api/cart?variants=scarf-dear,scarf-hidden,unknown-id");
+  assert.equal(cartResponse.headers.get("cache-control"), "no-store");
+  const cartRefresh = await cartResponse.json();
+  assert.deepEqual(cartRefresh, {
+    open: true,
+    variants: { "scarf-dear": { productId: "fixture-scarf", price: "$20.00", priceValue: 20, inStock: true, quantity: 4 } },
+  });
+
+  // Invalid IDs never reach Square, and one request covers at most 100 IDs.
+  const statsBeforeInvalid = await get<Record<string, number>>("/stats");
+  assert.deepEqual(await get("/api/cart?variants=bad!id,%20"), { open: true, variants: {} });
+  assert.deepEqual(await get("/stats"), statsBeforeInvalid);
+  const overLimit = Array.from({ length: 100 }, (_, index) => `filler-${index}`).concat("scarf-dear").join(",");
+  assert.deepEqual(await get(`/api/cart?variants=${overLimit}`), { open: true, variants: {} });
+
+  // Checkout finds the item by ID, so a saved line with a stale slug still works.
+  const scarfOrder = await submit("/api/checkout", { cart: JSON.stringify([{ ...line("scarf-dear", 4, "fixture-scarf"), productSlug: "stale-slug" }]) });
+  assert.equal(scarfOrder.headers.get("location"), "https://square.link/u/fixture");
 
   await get("/configure?delay=5000&title=Updated%20CMS%20title&advance=61000");
   const stale = await get<CmsResult>("/cms");
@@ -114,15 +165,21 @@ test("Cloudflare retains late Wix refreshes and rejects malformed form posts bef
   assert.equal((await get<{ id: string }>("/event")).id, "fixture-event");
   await get("/configure?eventDeleted=true&advance=31000");
   assert.equal(await get("/event"), null);
-  for (const failure of ["truncatedProducts", "failedCollections"]) {
+  for (const failure of ["failedCatalog", "failedInventory", "erroredCatalog", "malformedCatalog", "emptyCatalog", "arrayCatalog", "malformedInventory"]) {
     await get(`/configure?${failure}&advance=61000`);
     const retained = await get<CatalogResult>("/catalog");
     assert.equal(retained.home.products[0].slug, "fixture-product");
     assert.equal(retained.home.collections[0].name, "Fixture category");
   }
+  // Cart prices never come from data older than a minute. With Square still
+  // failing, the cart endpoint answers 503 and the cart keeps its saved values.
+  const unavailableCart = await fetch(origin + "/api/cart?variants=scarf-dear");
+  assert.equal(unavailableCart.status, 503);
+  assert.equal(unavailableCart.headers.get("cache-control"), "no-store");
+  assert.equal(unavailableCart.headers.get("retry-after"), "5");
 });
 
-test("Closed store mode blocks checkout and omits products without calling Wix Stores", { timeout: 45000 }, async (t) => {
+test("Closed store mode blocks checkout and omits products without calling Square", { timeout: 45000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "ucount-closed-store-test-"));
   const config = join(directory, "wrangler.json");
   await writeFile(config, JSON.stringify({
@@ -133,7 +190,8 @@ test("Closed store mode blocks checkout and omits products without calling Wix S
     alias: { "astro:middleware": fileURLToPath(new URL("../node_modules/astro/dist/core/middleware/index.js", import.meta.url)) },
     vars: {
       WIX_DATA_API_KEY: "local-fixture-key",
-      WIX_STORES_API_KEY: "local-fixture-key",
+      SQUARE_ACCESS_TOKEN: "local-fixture-key",
+      SQUARE_LOCATION_ID: "fixture-location",
       WIX_EVENTS_API_KEY: "local-fixture-key",
       WIX_FORMS_API_KEY: "local-fixture-key",
       STORE_MODE: "closed",
@@ -198,10 +256,13 @@ test("Closed store mode blocks checkout and omits products without calling Wix S
   assert.equal(llmsIndexResponse.status, 200);
   assert.match(await llmsIndexResponse.text(), /reopening in the New Year/i);
 
+  const closedCart = await fetch(origin + "/api/cart?variants=fixture-variation");
+  assert.deepEqual(await closedCart.json(), { open: false });
+
   const statsResponse = await fetch(origin + "/stats");
   assert.equal(statsResponse.status, 200);
   const calls = await statsResponse.json() as Record<string, number>;
   for (const pathname of Object.keys(calls)) {
-    assert.doesNotMatch(pathname, /stores-reader|\/ecom\//, `Unexpected Wix store call: ${pathname}`);
+    assert.doesNotMatch(pathname, /^\/v2\//, `Unexpected Square call: ${pathname}`);
   }
 });

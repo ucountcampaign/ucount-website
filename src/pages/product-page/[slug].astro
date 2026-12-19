@@ -1,7 +1,7 @@
 ---
 import BaseLayout from "../../layouts/BaseLayout.astro";
 import { getSiteSettings, resolveSiteSettings } from "../../lib/wix-cms";
-import { getStoreProductBySlug } from "../../lib/wix-store";
+import { getStoreProductBySlug } from "../../lib/square-store";
 import {
   breadcrumbSchema,
   DEFAULT_SOCIAL_IMAGE,
@@ -79,8 +79,9 @@ const canCheckout =
   (!product?.manageVariants || availableVariants.length > 0);
 const variantJson = JSON.stringify(product?.variants ?? []).replace(/</g, "\\u003c");
 const nonVariantMax = product && !product.manageVariants ? product.stockQuantity : null;
+// Only options the shop can sell link to gallery images.
 const directlyRelatedImageVariants = images.map((image) =>
-  (product?.variants ?? []).filter(
+  visibleVariants.filter(
     (variant) =>
       variant.image &&
       (variant.image.fullUrl === image.fullUrl ||
@@ -112,6 +113,10 @@ const initialVariant = product?.manageVariants
   ? availableVariants.find((variant) => variant.id === initialImageVariant?.variantId) ??
     availableVariants[0]
   : undefined;
+// Single-variation products still submit their variation ID, so checkout buys
+// exactly what the shopper saw.
+const singleVariant = product && !product.manageVariants ? visibleVariants[0] : undefined;
+const displayedPrice = initialVariant?.price || product?.price || "";
 const activeImageIndexCandidate = initialVariant
   ? imagesForPage.findIndex(
       (image) =>
@@ -245,8 +250,8 @@ setStoreCacheControl(Astro.response.headers);
               <p class="mb-3 text-xs font-semibold uppercase tracking-[0.2em] text-ember-600">{product.categoryNames.join(" / ")}</p>
             )}
             <h1 class="font-display text-4xl font-bold tracking-tight text-neutral-900 lg:text-5xl">{product.name}</h1>
-            {product.price && (
-              <p class="mt-4 font-display text-2xl font-bold text-ember-brand">{product.price}</p>
+            {displayedPrice && (
+              <p class="mt-4 font-display text-2xl font-bold text-ember-brand" data-product-price-display data-default-price={product.price}>{displayedPrice}</p>
             )}
 
             {!product.inStock && (
@@ -315,6 +320,9 @@ setStoreCacheControl(Astro.response.headers);
                     Select an available option before checkout.
                   </p>
                 </div>
+              )}
+              {singleVariant && (
+                <input id="variantId" type="hidden" name="variantId" value={singleVariant.id} />
               )}
 
               <div>
@@ -409,6 +417,7 @@ setStoreCacheControl(Astro.response.headers);
         const mainImage = document.getElementById("productMainImage");
         const mainImageLink = document.getElementById("productMainImageLink");
         const variantInput = document.getElementById("variantId");
+        const priceDisplay = document.querySelector("[data-product-price-display]");
         const variantError = document.querySelector("[data-variant-error]");
         const imageButtons = document.querySelectorAll("[data-image-button]");
         const imageStatus = document.querySelector("[data-image-status]");
@@ -659,18 +668,23 @@ setStoreCacheControl(Astro.response.headers);
           variantOptions.forEach((item) => {
             item.setAttribute("aria-selected", String(item === option));
           });
+
+          // Store the selection before the availability check, which reads it
+          // to apply the selected option's quantity limit.
+          variantInput.value = inStock && variantId ? variantId : "";
           setCheckoutAvailability(Boolean(inStock && variantId));
+          showOptionPrice(variants.find((item) => item.id === variantId)?.price);
+
+          if (!inStock || !variantId) {
+            hideStockHint();
+          }
 
           if (inStock && variantId) {
-            variantInput.value = variantId;
             variantTrigger?.removeAttribute("aria-invalid");
             if (variantError) {
               variantError.hidden = true;
             }
-            return;
           }
-
-          variantInput.value = "";
         }
 
         function clearVariantSelection() {
@@ -684,6 +698,22 @@ setStoreCacheControl(Astro.response.headers);
             item.setAttribute("aria-selected", "false");
           });
           setCheckoutAvailability(false);
+          showOptionPrice(undefined);
+          hideStockHint();
+        }
+
+        // Shows the chosen option's price, or the product price with no choice.
+        function showOptionPrice(price) {
+          if (priceDisplay) {
+            priceDisplay.textContent = price || priceDisplay.dataset.defaultPrice || "";
+          }
+        }
+
+        function hideStockHint() {
+          const hint = document.querySelector("[data-stock-hint]");
+          if (hint) {
+            hint.hidden = true;
+          }
         }
 
         function setCheckoutAvailability(isSelectedVariantAvailable) {
@@ -871,13 +901,19 @@ setStoreCacheControl(Astro.response.headers);
 
         const stockHint = document.querySelector("[data-stock-hint]");
 
+        // Checkout sells at most 100 units of one option.
+        const CHECKOUT_MAX_QUANTITY = 100;
+
+        // The most the shopper can buy: the option's stock, capped at 100.
         function getCurrentMaxQuantity() {
+          let stock = typeof nonVariantMax === "number" ? nonVariantMax : null;
+
           if (variantInput && variantInput.value) {
             const variant = variants.find((item) => item.id === variantInput.value);
-            return variant && typeof variant.quantity === "number" ? variant.quantity : null;
+            stock = variant && typeof variant.quantity === "number" ? variant.quantity : null;
           }
 
-          return typeof nonVariantMax === "number" ? nonVariantMax : null;
+          return typeof stock === "number" ? Math.min(stock, CHECKOUT_MAX_QUANTITY) : CHECKOUT_MAX_QUANTITY;
         }
 
         function setQuantity(value) {
@@ -887,7 +923,7 @@ setStoreCacheControl(Astro.response.headers);
 
           const min = Number.parseInt(quantityInput.min || "1", 10);
           const limit = getCurrentMaxQuantity();
-          const max = typeof limit === "number" ? Math.max(1, limit) : 100;
+          const max = Math.max(1, limit);
           const nextValue = Math.min(max, Math.max(min, value));
           quantityInput.value = String(nextValue);
           applyQuantityLimit();
@@ -900,35 +936,24 @@ setStoreCacheControl(Astro.response.headers);
 
           const limit = getCurrentMaxQuantity();
           const current = Number.parseInt(quantityInput.value || "1", 10) || 1;
+          quantityInput.max = String(Math.max(1, limit));
 
-          if (typeof limit === "number") {
-            quantityInput.max = String(Math.max(1, limit));
+          if (current > limit) {
+            quantityInput.value = String(Math.max(1, limit));
+          }
 
-            if (current > limit) {
-              quantityInput.value = String(Math.max(1, limit));
-            }
+          if (quantityIncrement) {
+            quantityIncrement.disabled =
+              quantityIncrement.dataset.lockedOut === "true" ||
+              Number.parseInt(quantityInput.value || "1", 10) >= limit;
+          }
 
-            if (quantityIncrement) {
-              quantityIncrement.disabled =
-                quantityIncrement.dataset.lockedOut === "true" ||
-                Number.parseInt(quantityInput.value || "1", 10) >= limit;
-            }
-
-            if (stockHint) {
-              if (limit <= 10) {
-                stockHint.textContent =
-                  limit === 1 ? "Only 1 left in stock" : `Only ${limit} left in stock`;
-                stockHint.hidden = false;
-              } else {
-                stockHint.hidden = true;
-              }
-            }
-          } else {
-            quantityInput.max = "100";
-            if (quantityIncrement) {
-              quantityIncrement.disabled = quantityIncrement.dataset.lockedOut === "true";
-            }
-            if (stockHint) {
+          if (stockHint) {
+            if (limit <= 10) {
+              stockHint.textContent =
+                limit === 1 ? "Only 1 left in stock" : `Only ${limit} left in stock`;
+              stockHint.hidden = false;
+            } else {
               stockHint.hidden = true;
             }
           }
@@ -943,6 +968,9 @@ setStoreCacheControl(Astro.response.headers);
         });
 
         checkoutForm?.addEventListener("submit", (event) => {
+          // Clamp a typed quantity to the limit before Buy Now sends it.
+          applyQuantityLimit();
+
           if (variantInput && !variantInput.value) {
             event.preventDefault();
             variantError?.removeAttribute("hidden");
